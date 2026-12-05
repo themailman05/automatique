@@ -168,9 +168,11 @@ fi
 
 # Ensure submodules are pinned to the correct commits
 echo "   Syncing submodules..."
-git submodule sync 2>/dev/null || true
-git submodule update --init --force plugins/f_link plugins/flutter_soloud 2>&1 || true
-git submodule update --init --force plugins/flutter_recorder 2>&1 || true
+if [[ -f "$REPO/.gitmodules" ]]; then
+  git submodule sync 2>/dev/null || true
+  git submodule update --init --force plugins/f_link plugins/flutter_soloud 2>&1 || true
+  git submodule update --init --force plugins/flutter_recorder 2>&1 || true
+fi
 echo "   Submodules synced"
 
 # ── Default checks ────────────────────────────────────────────────────────────
@@ -448,7 +450,7 @@ $PROMPT"
   echo "  ✅ Claude Code finished (${CLAUDE_ELAPSED}s)"
 
   # ── Step 2.5: Check if Claude Code made any changes ──
-  CHANGES="$(cd "$REPO" && git log origin/master..HEAD --oneline 2>/dev/null)"
+  CHANGES="$(cd "$REPO" && git log "$BASE_REF..HEAD" --oneline 2>/dev/null)"
   UNCOMMITTED="$(cd "$REPO" && git diff HEAD --stat 2>/dev/null)"
   if [[ -z "$CHANGES" && -z "$UNCOMMITTED" ]]; then
     echo "  ⚠️  No changes detected — Claude Code made no commits or modifications"
