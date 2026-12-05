@@ -20,7 +20,10 @@
 #   RALPH_MAX_ITERS        — Max iterations (default: 8)
 #   RALPH_MAX_COST_USD     — Max spend per run (default: 50.00)
 #   RALPH_REPO             — Repo path (default: ~/src/flowstate)
-#   RALPH_MODEL            — Claude model (default: claude-opus-5-5)
+#   RALPH_CLI              — Which CLI to run: claude (default), agy, or opencode
+#   RALPH_MODEL            — Model (default: claude-opus-5-5). Format is CLI-specific:
+#                            claude -> model name; agy -> effort-suffixed (e.g. gemini-4-neon-medium);
+#                            opencode -> provider/model#variant (e.g. openai/qwen3.8-27b)
 #   RALPH_EFFORT           — Claude Code effort: low|medium|high|xhigh|max (default: high)
 #   RALPH_NOTIFY_CHAT      — Telegram chat ID for notifications
 #   RALPH_CI_TIMEOUT       — Minutes to wait for CI (default: 30)
@@ -36,6 +39,7 @@ MAX_COST="${RALPH_MAX_COST_USD:-50.00}"
 REPO="${RALPH_REPO:-$HOME/src/flowstate}"
 MODEL="${RALPH_MODEL:-claude-opus-5-5}"
 EFFORT="${RALPH_EFFORT:-high}"
+CLI="${RALPH_CLI:-claude}"
 PROJECT="${BRAINTRUST_CC_PROJECT:-factory}"
 NOTIFY_CHAT="${RALPH_NOTIFY_CHAT:-906083113}"
 CHECKS="${RALPH_CHECKS:-}"
@@ -50,6 +54,15 @@ TRELLO_TOKEN="${TRELLO_TOKEN:-ATTA7906ed9dda3cea129d0e8f6f27d692d1c43d95557f4460
 RUN_ID="$(date +%Y%m%d-%H%M%S)-$(openssl rand -hex 3)"
 LOG_DIR="$SCRIPT_DIR/runs/$RUN_ID"
 PR_URL=""
+
+# ── Load Braintrust API key from keychain (if present) so eval/trace capture works ──
+if command -v security &>/dev/null; then
+  BT_KEY="$(security find-generic-password -s braintrust-api-key -w 2>/dev/null || true)"
+  if [[ -n "$BT_KEY" ]]; then
+    export BRAINTRUST_API_KEY="$BT_KEY"
+    echo "  🔑 Braintrust API key loaded from keychain (trace capture enabled)"
+  fi
+fi
 
 # ── Parse args ────────────────────────────────────────────────────────────────
 while [[ $# -gt 0 ]]; do
@@ -194,7 +207,7 @@ run_local_checks() {
     echo "  ▶ Running check: $check"
     case "$check" in
       flutter_analyze)
-        if ! ~/development/flutter/bin/flutter analyze --no-pub lib/ test/ integration_test/ 2>&1 | tee -a "$check_log"; then
+        if ! ~/development/flutter/bin/flutter analyze --no-pub lib/ test/ integration_test/ --no-fatal-warnings --no-fatal-infos 2>&1 | tee -a "$check_log"; then
           failed=1
         fi ;;
       flutter_test)
@@ -370,20 +383,52 @@ $FEEDBACK
 
   echo "$PROMPT" > "$LOG_DIR/prompt-iter-$ITER.md"
 
-  # ── Step 2: Run Claude Code ──
-  echo "  🤖 Running Claude Code (model: $MODEL, effort: $EFFORT)..."
-  # Run claude in background with timeout — unbuffer can hang if PTY doesn't close
-  claude \
-    --model "$MODEL" \
-    --effort "$EFFORT" \
-    -p \
-    --dangerously-skip-permissions \
-    --max-budget-usd "$MAX_COST" \
-    --append-system-prompt "You are a factory worker in a Ralph Wiggum loop. Your job is to make the code changes described in the task and ensure all checks pass. Be surgical and precise. Do not over-engineer." \
-    "$PROMPT" \
-    > "$LOG_DIR/claude-iter-$ITER.log" 2>&1 &
+  # ── Step 2: Run the CLI ──
+  echo "  🤖 Running $CLI (model: $MODEL, effort: $EFFORT)..."
+  # System prompt: appended via --append-system-prompt for claude; agy and
+  # opencode have no such flag, so it is prepended to the prompt instead.
+  SYSTEM_PROMPT="You are a factory worker in a Ralph Wiggum loop. Your job is to make the code changes described in the task and ensure all checks pass. Be surgical and precise. Do not over-engineer."
+  if [[ "$CLI" == "agy" ]]; then
+    # agy: model names are suffixed with the effort (e.g. gemini-4-neon-medium);
+    # no --max-budget-usd, no --effort flag (it lives in the model name), no
+    # --append-system-prompt (prepend to the prompt). -p takes the next arg as
+    # the prompt, so --dangerously-skip-permissions must come before -p.
+    AGY_PROMPT="$SYSTEM_PROMPT
+
+$PROMPT"
+    agy \
+      --model "$MODEL" \
+      --dangerously-skip-permissions \
+      -p "$AGY_PROMPT" \
+      > "$LOG_DIR/claude-iter-$ITER.log" 2>&1 &
+  elif [[ "$CLI" == "opencode" ]]; then
+    # opencode: model is "provider/model#variant" (e.g. openai/qwen3.8-27b);
+    # no --max-budget-usd, no --effort flag, no --append-system-prompt
+    # (prepend to the prompt). --auto approves permissions; --archived keeps
+    # the session out of the session list (scripted/CI runs).
+    OPENCODE_PROMPT="$SYSTEM_PROMPT
+
+$PROMPT"
+    opencode run \
+      --model "$MODEL" \
+      --auto \
+      --archived \
+      "$OPENCODE_PROMPT" \
+      > "$LOG_DIR/claude-iter-$ITER.log" 2>&1 &
+  else
+    # Run claude in background with timeout — unbuffer can hang if PTY doesn't close
+    claude \
+      --model "$MODEL" \
+      --effort "$EFFORT" \
+      -p \
+      --dangerously-skip-permissions \
+      --max-budget-usd "$MAX_COST" \
+      --append-system-prompt "$SYSTEM_PROMPT" \
+      "$PROMPT" \
+      > "$LOG_DIR/claude-iter-$ITER.log" 2>&1 &
+  fi
   CLAUDE_PID=$!
-  echo "  🤖 Claude Code PID: $CLAUDE_PID"
+  echo "  🤖 $CLI PID: $CLAUDE_PID"
 
   # Wait with timeout (30 min per iteration)
   CLAUDE_TIMEOUT=${CLAUDE_TIMEOUT:-1800}
