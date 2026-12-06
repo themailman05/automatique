@@ -127,7 +127,7 @@ fi
 # notifications, double-count commits against each other's work, and race on
 # push (2026-12-06 surplus-scout incident). One lock per repo+task; a lock
 # whose PID is dead is reclaimed.
-LOCK_KEY="$(printf '%s|%s' "$REPO" "$TASK_FILE" | md5 -q 2>/dev/null || printf '%s|%s' "$REPO" "$TASK_FILE" | md5sum | cut -d' ' -f1)"
+LOCK_KEY="$(printf '%s|%s' "$REPO" "${TASK_FILE:-$BEADS_ISSUE}" | md5 -q 2>/dev/null || printf '%s|%s' "$REPO" "${TASK_FILE:-$BEADS_ISSUE}" | md5sum | cut -d' ' -f1)"
 LOCK_FILE="/tmp/ralph-run-${LOCK_KEY}.lock"
 if [[ -f "$LOCK_FILE" ]]; then
   OLD_PID="$(cat "$LOCK_FILE" 2>/dev/null || true)"
@@ -465,6 +465,28 @@ if [[ -n "${FEEDBACK_FILE:-}" ]]; then
     echo "⚠️  --feedback-file not found: $FEEDBACK_FILE"
   fi
 fi
+
+# Beads as iterative memory: when tracking a bead, the bead comment thread is
+# the audit trail. A restarted run (new process, same bead) seeds its retry
+# feedback from the bead's latest REVIEW-GATE FINDINGS comment instead of a
+# static note — the next session reads the ledger and continues from there.
+if [[ -z "$FEEDBACK" && -n "$BEADS_ISSUE" ]]; then
+  FEEDBACK="$(bd_run comments "$BEADS_ISSUE" --json 2>/dev/null | python3 -c '
+import json, sys
+MARKER = "***"
+try:
+    comments = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+hits = [c for c in comments if MARKER in (c.get("text") or "")]
+if hits:
+    hits.sort(key=lambda c: c.get("created_at", ""))
+    print(hits[-1]["text"])
+')"
+  if [[ -n "$FEEDBACK" ]]; then
+    echo "  🧷 Seeded retry feedback from bead $BEADS_ISSUE (latest REVIEW-GATE FINDINGS comment)"
+  fi
+fi
 STATUS="running"
 PR_CREATED=false
 
@@ -481,7 +503,7 @@ while [[ $ITER -lt $MAX_ITERS ]]; do
     PROMPT="$PROMPT
 
 ---
-## PREVIOUS ATTEMPT DID NOT SHIP — Iteration $((ITER - 1))
+## PREVIOUS RUN(S) DID NOT SHIP — this is iteration $ITER of $MAX_ITERS
 
 The previous iteration failed checks or the review score gate. Address the feedback below and try again.
 Do NOT disable tests, weaken assertions, or suppress errors.
@@ -758,7 +780,7 @@ EOF
           [[ "${PR_REVIEW_OUT%%|*}" != "SKIP" ]] && PR_REVIEW_POSTED=true
         fi
         notify "🔍 Review gate: below the ${REVIEW_GATE} bar — iteration $((ITER + 1)) will address the findings"
-        beads_comment "🔍 **Review gate — iteration $ITER: BELOW BAR**
+        beads_comment "🔍 *** — review gate iteration $ITER: BELOW BAR**
 
 $GATE_BODY"
         continue
