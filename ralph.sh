@@ -436,9 +436,15 @@ run_eval() {
 # ── Main loop ─────────────────────────────────────────────────────────────────
 ITER=0
 FEEDBACK=""
-# Seed feedback for retry runs (e.g. a review-gate RETRY body from a prior run)
-if [[ -n "${FEEDBACK_FILE:-}" && -f "${FEEDBACK_FILE}" ]]; then
-  FEEDBACK="$(cat "$FEEDBACK_FILE")"
+# Seed feedback for retry runs (e.g. a review-gate RETRY body from a prior run).
+# Resolve relative paths against the script dir: cwd is $REPO by this point.
+if [[ -n "${FEEDBACK_FILE:-}" ]]; then
+  [[ "$FEEDBACK_FILE" = /* ]] || FEEDBACK_FILE="$SCRIPT_DIR/$FEEDBACK_FILE"
+  if [[ -f "$FEEDBACK_FILE" ]]; then
+    FEEDBACK="$(cat "$FEEDBACK_FILE")"
+  else
+    echo "⚠️  --feedback-file not found: $FEEDBACK_FILE"
+  fi
 fi
 STATUS="running"
 PR_CREATED=false
@@ -461,6 +467,9 @@ while [[ $ITER -lt $MAX_ITERS ]]; do
 The previous iteration failed checks or the review score gate. Address the feedback below and try again.
 Do NOT disable tests, weaken assertions, or suppress errors.
 Fix the actual underlying problem.
+If this is a review-gate retry, the previous commit already passed CI but scored below
+the bar: concluding "the task is already done" is a FAILURE. You must commit at least
+one change that addresses EVERY finding below.
 
 \`\`\`
 $FEEDBACK
