@@ -556,6 +556,16 @@ $PROMPT"
   CHANGES="$(cd "$REPO" && git log "$BASE_REF..HEAD" --oneline 2>/dev/null)"
   UNCOMMITTED="$(cd "$REPO" && git diff HEAD --stat 2>/dev/null)"
   if [[ -z "$CHANGES" && -z "$UNCOMMITTED" ]]; then
+    # Builder produced nothing. Distinguish "task already done" from "builder
+    # errored out" (credit/auth/rate-limit) — the latter must abort, not burn
+    # the remaining iterations against an unchanged tree.
+    BUILDER_LOG="$LOG_DIR/claude-iter-$ITER.log"
+    if grep -qiE "weekly limit|out of usage credits|rate.?limit|insufficient credit|quota|unauthorized|invalid api key|authentication|overloaded" "$BUILDER_LOG" 2>/dev/null; then
+      echo "  🛑 Builder errored (credit/auth/rate-limit) — aborting, not retrying"
+      notify "🛑 Builder error (credits/auth/rate-limit) at iteration $ITER — aborting run"
+      STATUS="builder_error"
+      break
+    fi
     echo "  ⚠️  No changes detected — Claude Code made no commits or modifications"
     if [[ $ITER -eq 1 ]]; then
       echo "  ℹ️  Task may already be complete on this branch"
@@ -820,6 +830,28 @@ EOF
   echo ""
   echo "  ⏰ CI TIMED OUT after $ITER iteration(s)"
   beads_comment "⏰ CI timed out after $ITER iteration(s) — run $RUN_ID. PR: $PR_URL"
+
+elif [[ "$STATUS" == "builder_error" ]]; then
+  cat > "$LOG_DIR/result.json" <<EOF
+{"run_id":"$RUN_ID","status":"builder_error","iterations":$ITER,"max_iters":$MAX_ITERS,"branch":"$BRANCH","pr":"${PR_URL:-none}","model":"$MODEL","bead":"$BEADS_ISSUE"}
+EOF
+
+  BUILDER_ERR="$(grep -iE "weekly limit|out of usage credits|rate.?limit|insufficient credit|quota|unauthorized|invalid api key|authentication|overloaded" "$LOG_DIR/claude-iter-$ITER.log" 2>/dev/null | head -1)"
+  echo ""
+  echo "  🛑 BUILDER ERROR at iteration $ITER — $BUILDER_ERR"
+  notify "🏭⚠️ Factory run halted — builder error
+
+*${TASK_TITLE}*
+Stopped at iteration $ITER/$MAX_ITERS (builder could not run).
+Error: $BUILDER_ERR
+PR: ${PR_URL:-none}
+Logs: $LOG_DIR"
+  beads_comment "🏭⚠️ **Factory Run Halted — $RUN_ID**
+
+**Builder error at iteration $ITER/$MAX_ITERS** (credits/auth/rate-limit), not a task failure.
+**Error:** $BUILDER_ERR
+**Branch:** \`$BRANCH\`
+**PR:** ${PR_URL:-none}"
 
 else
   cat > "$LOG_DIR/result.json" <<EOF
