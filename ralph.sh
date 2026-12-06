@@ -157,9 +157,21 @@ fi
 
 cd "$REPO"
 
+# Detect base branch (main vs master); RALPH_BASE_REF overrides (e.g. an unmerged feature branch)
+git fetch origin --prune 2>/dev/null || true
+BASE_REF="${RALPH_BASE_REF:-}"
+if [[ -z "$BASE_REF" ]]; then
+  if git show-ref --verify --quiet refs/remotes/origin/main; then
+    BASE_REF="origin/main"
+  else
+    BASE_REF="origin/master"
+  fi
+fi
+echo "   Base ref: $BASE_REF"
+
 # Create or checkout branch
 if ! git show-ref --verify --quiet "refs/heads/$BRANCH" 2>/dev/null; then
-  git checkout -b "$BRANCH" origin/master 2>/dev/null || git checkout -b "$BRANCH"
+  git checkout -b "$BRANCH" "$BASE_REF" 2>/dev/null || git checkout -b "$BRANCH"
   echo "   Created branch: $BRANCH"
 else
   git checkout "$BRANCH"
