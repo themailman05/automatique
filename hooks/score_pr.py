@@ -36,7 +36,8 @@ REPO = os.environ.get("RALPH_REPO", os.path.expanduser("~/src/flowstate"))
 
 # ── Load run data ─────────────────────────────────────────────────────────────
 
-result = json.loads((RUN_DIR / "result.json").read_text())
+# result.json may contain raw control chars (harness-written); be lenient.
+result = json.loads((RUN_DIR / "result.json").read_text(), strict=False)
 task_text = (RUN_DIR / "task.md").read_text() if (RUN_DIR / "task.md").exists() else ""
 
 run_id = result["run_id"]
@@ -47,16 +48,34 @@ pr_url = result.get("pr", "")
 
 # ── Gather evidence ──────────────────────────────────────────────────────────
 
+# Prefer the PR's actual base (stacked PRs); fall back to default-branch detection.
+def _ref_exists(ref: str) -> bool:
+    return subprocess.run(["git", "-C", REPO, "rev-parse", "--verify", ref],
+                          stderr=subprocess.DEVNULL).returncode == 0
+
+BASE = "origin/main"
+if pr_url:
+    try:
+        base_ref = subprocess.check_output(
+            ["gh", "pr", "view", pr_url, "--json", "baseRefName", "--jq", ".baseRefName"],
+            text=True, stderr=subprocess.DEVNULL).strip()
+        if base_ref and _ref_exists(f"origin/{base_ref}"):
+            BASE = f"origin/{base_ref}"
+    except Exception:
+        pass
+if not _ref_exists(BASE):
+    BASE = "origin/master" if not _ref_exists("origin/main") else "origin/main"
+
 # 1. PR diff
 diff_content = ""
 diff_stat = ""
 try:
     diff_stat = subprocess.check_output(
-        ["git", "-C", REPO, "diff", f"origin/master...{branch}", "--stat"],
+        ["git", "-C", REPO, "diff", f"{BASE}...{branch}", "--stat"],
         text=True, stderr=subprocess.DEVNULL
     )[:2000]
     diff_content = subprocess.check_output(
-        ["git", "-C", REPO, "diff", f"origin/master...{branch}"],
+        ["git", "-C", REPO, "diff", f"{BASE}...{branch}"],
         text=True, stderr=subprocess.DEVNULL
     )[:15000]  # Cap at 15k chars for LLM context
 except Exception as e:
