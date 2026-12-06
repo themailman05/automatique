@@ -64,6 +64,15 @@ if command -v security &>/dev/null; then
   fi
 fi
 
+# ── Load chonk LLM key from keychain (if present) so hook judge evals work ──
+LLAMA_KEY="$(security find-generic-password -a chonk-llm -s chonk-llama-api-key -w 2>/dev/null || true)"
+if [[ -n "$LLAMA_KEY" ]]; then
+  export LLAMA_API_KEY="$LLAMA_KEY"
+  export FACTORY_JUDGE_BASE_URL="${FACTORY_JUDGE_BASE_URL:-http://100.93.91.31:8083/v1}"
+  export FACTORY_JUDGE_MODEL="${FACTORY_JUDGE_MODEL:-qwen4-35b-a3b}"
+  echo "  🔑 chonk LLM key loaded from keychain (hook judge evals enabled)"
+fi
+
 # ── Parse args ────────────────────────────────────────────────────────────────
 while [[ $# -gt 0 ]]; do
   case "$1" in

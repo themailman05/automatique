@@ -32,7 +32,6 @@ if not RUN_DIR or not (RUN_DIR / "result.json").exists():
     sys.exit(1)
 
 PROJECT = os.environ.get("BRAINTRUST_CC_PROJECT", "Factory")
-REPO = os.environ.get("RALPH_REPO", os.path.expanduser("~/src/flowstate"))
 
 # ── Load run data ─────────────────────────────────────────────────────────────
 
@@ -44,7 +43,20 @@ run_id = result["run_id"]
 status = result["status"]
 iters = int(result["iterations"])
 branch = result.get("branch", "")
-pr_url = result.get("pr", "")
+
+# result["pr"] may carry harness noise ("Warning: ..." prefix); extract the URL.
+_pr_m = re.search(r"https://github\.com/([\w.-]+)/([\w.-]+)/pull/(\d+)", result.get("pr", "") or "")
+pr_url = (f"https://github.com/{_pr_m.group(1)}/{_pr_m.group(2)}/pull/{_pr_m.group(3)}"
+          if _pr_m else result.get("pr", ""))
+
+# Repo: prefer the PR's own repo (~/src/<name>), then env override, then legacy default.
+def _repo_from_pr() -> str:
+    if not _pr_m:
+        return ""
+    cand = os.path.expanduser(f"~/src/{_pr_m.group(2)}")
+    return cand if os.path.isdir(os.path.join(cand, ".git")) else ""
+
+REPO = _repo_from_pr() or os.environ.get("RALPH_REPO", os.path.expanduser("~/src/flowstate"))
 
 # ── Gather evidence ──────────────────────────────────────────────────────────
 
@@ -174,23 +186,34 @@ Set verdict to PASS if overall >= 0.7, NEEDS_WORK if >= 0.4, FAIL otherwise.
 
 print(f"  🧠 Scoring PR with LLM...")
 
-# Use braintrust's OpenAI-compatible client
-from braintrust import wrap_openai
+# Use braintrust's OpenAI-compatible client, or a local OpenAI-compatible judge
+# endpoint when FACTORY_JUDGE_BASE_URL is set (e.g. chonk's qwen server).
 from openai import OpenAI
 
-client = wrap_openai(OpenAI(
-    api_key=os.environ.get("BRAINTRUST_API_KEY"),
-    base_url="https://api.braintrust.dev/v1/proxy",
-))
+_judge_base = os.environ.get("FACTORY_JUDGE_BASE_URL", "")
+if _judge_base:
+    _key_env = os.environ.get("FACTORY_JUDGE_API_KEY_ENV", "LLAMA_API_KEY")
+    client = OpenAI(
+        api_key=os.environ.get(_key_env, ""),
+        base_url=_judge_base,
+    )
+    _model = os.environ.get("FACTORY_JUDGE_MODEL", "qwen4-35b-a3b")
+else:
+    from braintrust import wrap_openai
+    client = wrap_openai(OpenAI(
+        api_key=os.environ.get("BRAINTRUST_API_KEY"),
+        base_url="https://api.braintrust.dev/v1/proxy",
+    ))
+    _model = os.environ.get("FACTORY_JUDGE_MODEL", "claude-sonnet-5-5")
 
 response = client.chat.completions.create(
-    model=os.environ.get("FACTORY_JUDGE_MODEL", "claude-sonnet-5-5"),
+    model=_model,
     messages=[
         {"role": "system", "content": "You are a code review scorer. Be precise and honest. Score based on evidence in the diff and CI results, not assumptions."},
         {"role": "user", "content": scoring_prompt},
     ],
     temperature=0,
-    max_tokens=2000,
+    max_tokens=4000,  # reasoning models spend part of the budget on thinking
 )
 
 raw_response = response.choices[0].message.content
@@ -239,7 +262,7 @@ logger.log(
     metadata={
         "run_id": run_id,
         "scorer": "llm-pr-scorer",
-        "model": os.environ.get("FACTORY_JUDGE_MODEL", "claude-sonnet-5-5"),
+        "model": _model,
         "iterations": iters,
     },
 )
