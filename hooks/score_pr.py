@@ -224,15 +224,37 @@ response = client.chat.completions.create(
     max_tokens=4000,  # reasoning models spend part of the budget on thinking
 )
 
-raw_response = response.choices[0].message.content
+raw_response = response.choices[0].message.content or ""
 
-# Parse JSON from response
-json_match = re.search(r'```json\s*(.*?)\s*```', raw_response, re.DOTALL)
-if json_match:
-    scores_json = json.loads(json_match.group(1))
-else:
-    # Try raw JSON
-    scores_json = json.loads(raw_response)
+# Parse JSON from response — judges often wrap JSON in fences or prose.
+def _extract_json(text: str):
+    # 1. fenced block (```json or plain ```)
+    for pat in (r'```json\s*(.*?)\s*```', r'```\s*(.*?)\s*```'):
+        m = re.search(pat, text, re.DOTALL)
+        if m:
+            try:
+                return json.loads(m.group(1))
+            except json.JSONDecodeError:
+                pass
+    # 2. raw parse
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        pass
+    # 3. outermost brace-delimited object
+    start, end = text.find("{"), text.rfind("}")
+    if start != -1 and end > start:
+        try:
+            return json.loads(text[start:end + 1])
+        except json.JSONDecodeError:
+            pass
+    raise ValueError(f"judge response is not JSON: {text[:400]!r}")
+
+try:
+    scores_json = _extract_json(raw_response)
+except ValueError as e:
+    print(f"  ⚠️  {e}", file=sys.stderr)
+    sys.exit(1)
 
 # ── Extract scores ────────────────────────────────────────────────────────────
 
