@@ -122,6 +122,25 @@ if [[ -z "$TASK_FILE" && -z "$BEADS_ISSUE" ]]; then
   exit 1
 fi
 
+# ── Single-run lock ───────────────────────────────────────────────────────────
+# Two concurrent ralph.sh processes on the same repo+branch interleave their
+# notifications, double-count commits against each other's work, and race on
+# push (2026-12-06 surplus-scout incident). One lock per repo+task; a lock
+# whose PID is dead is reclaimed.
+LOCK_KEY="$(printf '%s|%s' "$REPO" "$TASK_FILE" | md5 -q 2>/dev/null || printf '%s|%s' "$REPO" "$TASK_FILE" | md5sum | cut -d' ' -f1)"
+LOCK_FILE="/tmp/ralph-run-${LOCK_KEY}.lock"
+if [[ -f "$LOCK_FILE" ]]; then
+  OLD_PID="$(cat "$LOCK_FILE" 2>/dev/null || true)"
+  if [[ -n "$OLD_PID" ]] && kill -0 "$OLD_PID" 2>/dev/null; then
+    echo "❌ Another ralph.sh run is already active for this repo+task (PID $OLD_PID) — refusing to double-launch." >&2
+    echo "   If it is dead, remove $LOCK_FILE and retry." >&2
+    exit 1
+  fi
+  echo "♻️  Reclaiming stale lock (dead PID ${OLD_PID:-?})"
+fi
+echo "$$" > "$LOCK_FILE"
+trap 'rm -f "$LOCK_FILE"' EXIT
+
 # ── Beads integration ─────────────────────────────────────────────────────────
 # The beads issue is the tracker + context store for this run. If no task file
 # was given, the task spec is rendered from the issue's fields.
@@ -549,8 +568,9 @@ $PROMPT"
       break
     fi
   done
-  wait "$CLAUDE_PID" 2>/dev/null || true
-  echo "  ✅ Claude Code finished (${CLAUDE_ELAPSED}s)"
+  BUILDER_RC=0
+  wait "$CLAUDE_PID" 2>/dev/null || BUILDER_RC=$?
+  echo "  ✅ Claude Code finished (${CLAUDE_ELAPSED}s, exit ${BUILDER_RC})"
 
   # ── Step 2.5: Check if Claude Code made any changes ──
   CHANGES="$(cd "$REPO" && git log "$BASE_REF..HEAD" --oneline 2>/dev/null)"
@@ -560,8 +580,21 @@ $PROMPT"
     # errored out" (credit/auth/rate-limit) — the latter must abort, not burn
     # the remaining iterations against an unchanged tree.
     BUILDER_LOG="$LOG_DIR/claude-iter-$ITER.log"
-    if grep -qiE "weekly limit|out of usage credits|rate.?limit|insufficient credit|quota|unauthorized|invalid api key|authentication|overloaded" "$BUILDER_LOG" 2>/dev/null; then
-      echo "  🛑 Builder errored (credit/auth/rate-limit) — aborting, not retrying"
+    # Reliable builder-error signal. The builder's log echoes every file it
+    # reads, and this repos legitimately contain 'rate limit'/'quota' strings
+    # (telegram.py, sources/base.py, store.py) — keyword-grepping the whole
+    # log false-positived on healthy runs (2026-12-06 incident). So:
+    #   1) Unambiguous CLI credit-exhaustion banners: safe to match anywhere.
+    #   2) Anything looser requires a NON-ZERO builder exit AND the signature
+    #      in the last 30 lines, where real CLI error banners appear.
+    BUILDER_ERROR=false
+    if grep -qiE "you('ve| have) hit your (weekly|session|daily) limit|out of usage credits|insufficient credit" "$BUILDER_LOG" 2>/dev/null; then
+      BUILDER_ERROR=true
+    elif [[ $BUILDER_RC -ne 0 ]] && tail -30 "$BUILDER_LOG" 2>/dev/null | grep -qiE "rate.?limit|quota|unauthorized|invalid api key|authentication|overloaded|HTTP 429|429 too many"; then
+      BUILDER_ERROR=true
+    fi
+    if [[ "$BUILDER_ERROR" == true ]]; then
+      echo "  🛑 Builder errored (credit/auth/rate-limit, exit ${BUILDER_RC}) — aborting, not retrying"
       notify "🛑 Builder error (credits/auth/rate-limit) at iteration $ITER — aborting run"
       STATUS="builder_error"
       break
@@ -716,6 +749,14 @@ EOF
         echo "  🔁 Review gate BELOW BAR — sending back to the line (iteration $((ITER + 1)) will address the findings)"
         FEEDBACK="$GATE_BODY"
         STATUS="review"
+        # Surface the findings on the PR itself so a human can see why the run
+        # was bounced — once per run, best-effort (never wedges the loop).
+        if [[ -n "$PR_URL" && "${PR_REVIEW_POSTED:-false}" != "true" ]]; then
+          PR_REVIEW_OUT="$("${SCRIPT_DIR}/.venv/bin/python3" "${SCRIPT_DIR}/hooks/pr_review.py" \
+            "$LOG_DIR/score.json" "$PR_URL" --gate "$REVIEW_GATE" 2>/dev/null)" || PR_REVIEW_OUT="SKIP|pr_review.py failed"
+          echo "  📎 PR findings: ${PR_REVIEW_OUT}"
+          [[ "${PR_REVIEW_OUT%%|*}" != "SKIP" ]] && PR_REVIEW_POSTED=true
+        fi
         notify "🔍 Review gate: below the ${REVIEW_GATE} bar — iteration $((ITER + 1)) will address the findings"
         beads_comment "🔍 **Review gate — iteration $ITER: BELOW BAR**
 
