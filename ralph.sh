@@ -104,6 +104,7 @@ while [[ $# -gt 0 ]]; do
     --skip-ci)      SKIP_CI="true"; shift ;;
     --notify)       NOTIFY_CHAT="$2"; shift 2 ;;
     --issue)        BEADS_ISSUE="$2"; shift 2 ;;
+    --feedback-file) FEEDBACK_FILE="$2"; shift 2 ;;
     --help|-h)
       head -20 "$0" | grep '^#' | sed 's/^# \?//'
       exit 0 ;;
@@ -435,6 +436,10 @@ run_eval() {
 # ── Main loop ─────────────────────────────────────────────────────────────────
 ITER=0
 FEEDBACK=""
+# Seed feedback for retry runs (e.g. a review-gate RETRY body from a prior run)
+if [[ -n "${FEEDBACK_FILE:-}" && -f "${FEEDBACK_FILE}" ]]; then
+  FEEDBACK="$(cat "$FEEDBACK_FILE")"
+fi
 STATUS="running"
 PR_CREATED=false
 
