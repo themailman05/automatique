@@ -468,7 +468,7 @@ The previous iteration failed checks or the review score gate. Address the feedb
 Do NOT disable tests, weaken assertions, or suppress errors.
 Fix the actual underlying problem.
 If this is a review-gate retry, the previous commit already passed CI but scored below
-the bar: concluding "the task is already done" is a FAILURE. You must commit at least
+the bar: concluding 'the task is already done' is a FAILURE. You must commit at least
 one change that addresses EVERY finding below.
 
 \`\`\`
