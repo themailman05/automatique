@@ -13,7 +13,14 @@
 #
 # Usage:
 #   ./ralph.sh <task-file.md>
+#   ./ralph.sh --issue <bead-id>                # task rendered from the beads issue
+#   ./ralph.sh <task-file.md> --issue <bead-id> # task file + beads tracking
 #   ./ralph.sh <task-file.md> --branch my-feature --max-iters 10
+#
+# Beads integration (tracker + context store):
+#   The beads workspace lives in this factory dir (.beads/). With --issue, the
+#   run claims the bead (status → in_progress), comments progress on every
+#   iteration, links the PR, and closes the bead with the PR URL on success.
 #
 # Environment:
 #   BRAINTRUST_API_KEY     — Required for tracing
@@ -48,9 +55,8 @@ CI_TIMEOUT="${RALPH_CI_TIMEOUT:-30}"
 SKIP_CI="${RALPH_SKIP_CI:-false}"
 BRANCH=""
 TASK_FILE=""
-TRELLO_CARD=""
-TRELLO_API_KEY="${TRELLO_API_KEY:-ae43d779b1613b63bfc9d996460d186b}"
-TRELLO_TOKEN="${TRELLO_TOKEN:-ATTA7906ed9dda3cea129d0e8f6f27d692d1c43d95557f44602579314f8aca419afcFBF7019A}"
+BEADS_ISSUE=""
+BEADS_DIR="$SCRIPT_DIR"   # beads workspace (.beads/) lives in the factory dir
 RUN_ID="$(date +%Y%m%d-%H%M%S)-$(openssl rand -hex 3)"
 LOG_DIR="$SCRIPT_DIR/runs/$RUN_ID"
 PR_URL=""
@@ -87,7 +93,7 @@ while [[ $# -gt 0 ]]; do
     --ci-timeout)   CI_TIMEOUT="$2"; shift 2 ;;
     --skip-ci)      SKIP_CI="true"; shift ;;
     --notify)       NOTIFY_CHAT="$2"; shift 2 ;;
-    --trello-card)  TRELLO_CARD="$2"; shift 2 ;;
+    --issue)        BEADS_ISSUE="$2"; shift 2 ;;
     --help|-h)
       head -20 "$0" | grep '^#' | sed 's/^# \?//'
       exit 0 ;;
@@ -100,8 +106,68 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ -z "$TASK_FILE" && -z "$BEADS_ISSUE" ]]; then
+  echo "Usage: ralph.sh <task-file.md> | --issue <bead-id> [--branch NAME] [--max-iters N]" >&2
+  exit 1
+fi
+
+# ── Beads integration ─────────────────────────────────────────────────────────
+# The beads issue is the tracker + context store for this run. If no task file
+# was given, the task spec is rendered from the issue's fields.
+if [[ -n "$BEADS_ISSUE" ]] && ! command -v bd >/dev/null 2>&1; then
+  echo "⚠️  bd not found on PATH — continuing without beads tracking" >&2
+  BEADS_ISSUE=""
+fi
+
+bd_run() { bd -C "$BEADS_DIR" "$@"; }
+
+beads_render_task() {
+  bd_run show "$1" --json | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+i = data[0] if isinstance(data, list) and data else data
+out = ["# " + (i.get("title") or "").strip(), ""]
+for name, key in [("Description", "description"), ("Design Notes", "design"),
+                  ("Acceptance Criteria", "acceptance_criteria"), ("Notes", "notes")]:
+    v = (i.get(key) or "").strip()
+    if v:
+        out += ["## " + name, "", v, ""]
+labels = ", ".join(i.get("labels") or [])
+if labels:
+    out += ["Labels: " + labels, ""]
+print("\n".join(out).rstrip())
+'
+}
+
+beads_comment() {
+  local text="$1"
+  [[ -n "$BEADS_ISSUE" ]] || return 0
+  printf '%s' "$text" | bd_run comment "$BEADS_ISSUE" --stdin >/dev/null 2>&1 && \
+    echo "  🧷 Beads comment posted ($BEADS_ISSUE)" || true
+}
+
+if [[ -n "$BEADS_ISSUE" ]]; then
+  BEAD_JSON="$(bd_run show "$BEADS_ISSUE" --json 2>/dev/null)" || BEAD_JSON=""
+  BEAD_COUNT="$(printf '%s' "$BEAD_JSON" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+    print(len(d) if isinstance(d, list) else (1 if d else 0))
+except Exception:
+    print(0)')"
+  if [[ "$BEAD_COUNT" == "0" ]]; then
+    echo "Bead not found: $BEADS_ISSUE (bd -C $BEADS_DIR show $BEADS_ISSUE)" >&2
+    exit 1
+  fi
+  if [[ -z "$TASK_FILE" ]]; then
+    mkdir -p "$LOG_DIR"
+    beads_render_task "$BEADS_ISSUE" > "$LOG_DIR/beads-task.md"
+    TASK_FILE="$LOG_DIR/beads-task.md"
+  fi
+fi
+
 if [[ -z "$TASK_FILE" ]]; then
-  echo "Usage: ralph.sh <task-file.md> [--branch NAME] [--max-iters N]" >&2
+  echo "Task file required (no --issue given)" >&2
   exit 1
 fi
 
@@ -122,21 +188,12 @@ notify() {
   fi
 }
 
-trello_comment() {
-  local text="$1"
-  if [[ -n "$TRELLO_CARD" && -n "$TRELLO_API_KEY" && -n "$TRELLO_TOKEN" ]]; then
-    curl -s -X POST "https://api.trello.com/1/cards/${TRELLO_CARD}/actions/comments?key=${TRELLO_API_KEY}&token=${TRELLO_TOKEN}" \
-      --data-urlencode "text=$text" > /dev/null 2>&1 || true
-    echo "  📋 Trello comment posted (iter $ITER)"
-  fi
-}
-
 # ── Setup ─────────────────────────────────────────────────────────────────────
 mkdir -p "$LOG_DIR"
 cp "$TASK_FILE" "$LOG_DIR/task.md"
 
 TASK="$(cat "$TASK_FILE")"
-TASK_TITLE="$(head -1 "$TASK_FILE" | sed 's/^#\+ //')"
+TASK_TITLE="$(head -1 "$TASK_FILE" | sed -E 's/^#+ *//')"
 BRANCH="${BRANCH:-agent/ralph-$RUN_ID}"
 
 echo "🏭 Ralph Wiggum Loop — Run $RUN_ID"
@@ -154,14 +211,15 @@ notify "🏭 Factory run started: *${TASK_TITLE}*
 Branch: \`$BRANCH\`
 Model: $MODEL | Max iters: $MAX_ITERS"
 
-# ── Move Trello card to In Progress ──────────────────────────────────────────
-if [[ -n "$TRELLO_CARD" && -n "${TRELLO_API_KEY:-}" && -n "${TRELLO_TOKEN:-}" ]]; then
-  TRELLO_IN_PROGRESS="698863532d2d3df37df5b0b6"
-  curl -s -X PUT "https://api.trello.com/1/cards/${TRELLO_CARD}/idList" \
-    -d "value=$TRELLO_IN_PROGRESS" \
-    -d "key=$TRELLO_API_KEY" \
-    -d "token=$TRELLO_TOKEN" > /dev/null 2>&1 && \
-    echo "  📋 Trello card moved to In Progress" || true
+# ── Claim the beads issue (status → in_progress) ─────────────────────────────
+if [[ -n "$BEADS_ISSUE" ]]; then
+  if bd_run update "$BEADS_ISSUE" --claim >/dev/null 2>&1; then
+    echo "  🧷 Claimed $BEADS_ISSUE (in_progress)"
+  else
+    echo "  ⚠️  Could not claim $BEADS_ISSUE — already claimed by another actor?"
+  fi
+  beads_comment "🏭 Factory run $RUN_ID started
+Branch: $BRANCH | Repo: $REPO | Model: $MODEL"
 fi
 
 cd "$REPO"
@@ -504,7 +562,7 @@ $PROMPT"
       EVAL_MD=$(echo "$EVAL_JSON" | python3 -c "import json,sys; print(json.load(sys.stdin).get('markdown',''))" 2>/dev/null || echo "")
     fi
 
-    trello_comment "🔄 **Ralph Loop $ITER/$MAX_ITERS — RETRY**
+    beads_comment "🔄 **Ralph Loop $ITER/$MAX_ITERS — RETRY**
 
 **Status:** ❌ Local checks failed
 
@@ -530,7 +588,7 @@ $EVAL_MD"
     EVAL_MD=$(echo "$EVAL_JSON" | python3 -c "import json,sys; print(json.load(sys.stdin).get('markdown',''))" 2>/dev/null || echo "")
   fi
 
-  trello_comment "✅ **Ralph Loop $ITER/$MAX_ITERS — CHECKS PASSED**
+  beads_comment "✅ **Ralph Loop $ITER/$MAX_ITERS — CHECKS PASSED**
 
 **Status:** Local checks passed, pushing to CI
 
@@ -556,7 +614,7 @@ $EVAL_MD"
 ### Task
 $(cat "$LOG_DIR/task.md")
 
-$(if [[ -n "$TRELLO_CARD" ]]; then echo "### Trello"; echo "https://trello.com/c/$TRELLO_CARD"; fi)
+$(if [[ -n "$BEADS_ISSUE" ]]; then echo "### Beads Tracker"; echo "Tracker issue: \`$BEADS_ISSUE\` (L'Automatique beads board — \`bd -C $SCRIPT_DIR list\`)"; fi)
 
 ---
 *Generated by L-Automatique factory harness*
@@ -625,7 +683,7 @@ if [[ "$STATUS" == "success" ]]; then
 ### Task
 $(cat "$LOG_DIR/task.md")
 
-$(if [[ -n "$TRELLO_CARD" ]]; then echo "### Trello"; echo "https://trello.com/c/$TRELLO_CARD"; fi)
+$(if [[ -n "$BEADS_ISSUE" ]]; then echo "### Beads Tracker"; echo "Tracker issue: \`$BEADS_ISSUE\` (L'Automatique beads board — \`bd -C $SCRIPT_DIR list\`)"; fi)
 
 ---
 *Generated by L-Automatique factory harness*
@@ -634,7 +692,7 @@ EOF
 
   # Save result
   cat > "$LOG_DIR/result.json" <<EOF
-{"run_id":"$RUN_ID","status":"success","iterations":$ITER,"max_iters":$MAX_ITERS,"branch":"$BRANCH","pr":"$PR_URL","model":"$MODEL"}
+{"run_id":"$RUN_ID","status":"success","iterations":$ITER,"max_iters":$MAX_ITERS,"branch":"$BRANCH","pr":"$PR_URL","model":"$MODEL","bead":"$BEADS_ISSUE"}
 EOF
 
   # Run Braintrust eval
@@ -671,7 +729,7 @@ Model: $MODEL
 
 📊 $SCORE_MSG"
 
-  trello_comment "🏭✅ **Factory Run Complete — $RUN_ID**
+  beads_comment "🏭✅ **Factory Run Complete — $RUN_ID**
 
 **Result:** SUCCESS after $ITER/$MAX_ITERS iterations
 **PR:** $PR_URL
@@ -679,17 +737,27 @@ Model: $MODEL
 
 📊 $SCORE_MSG"
 
+  # Close the bead with the PR link as the reason
+  if [[ -n "$BEADS_ISSUE" ]]; then
+    if bd_run close "$BEADS_ISSUE" --reason "Factory run $RUN_ID — CI green. PR: $PR_URL" >/dev/null 2>&1; then
+      echo "  🧷 Closed $BEADS_ISSUE"
+    else
+      echo "  ⚠️  Could not close $BEADS_ISSUE (open children/blockers? try: bd close $BEADS_ISSUE --force)"
+    fi
+  fi
+
 elif [[ "$STATUS" == "ci_timeout" ]]; then
   cat > "$LOG_DIR/result.json" <<EOF
-{"run_id":"$RUN_ID","status":"ci_timeout","iterations":$ITER,"branch":"$BRANCH","pr":"$PR_URL","model":"$MODEL"}
+{"run_id":"$RUN_ID","status":"ci_timeout","iterations":$ITER,"branch":"$BRANCH","pr":"$PR_URL","model":"$MODEL","bead":"$BEADS_ISSUE"}
 EOF
 
   echo ""
   echo "  ⏰ CI TIMED OUT after $ITER iteration(s)"
+  beads_comment "⏰ CI timed out after $ITER iteration(s) — run $RUN_ID. PR: $PR_URL"
 
 else
   cat > "$LOG_DIR/result.json" <<EOF
-{"run_id":"$RUN_ID","status":"failed","iterations":$ITER,"max_iters":$MAX_ITERS,"branch":"$BRANCH","pr":"${PR_URL:-none}","model":"$MODEL"}
+{"run_id":"$RUN_ID","status":"failed","iterations":$ITER,"max_iters":$MAX_ITERS,"branch":"$BRANCH","pr":"${PR_URL:-none}","model":"$MODEL","bead":"$BEADS_ISSUE"}
 EOF
 
   echo ""
@@ -702,7 +770,7 @@ Iterations: $MAX_ITERS/$MAX_ITERS exhausted
 Model: $MODEL
 Logs: $LOG_DIR"
 
-  trello_comment "🏭❌ **Factory Run Failed — $RUN_ID**
+  beads_comment "🏭❌ **Factory Run Failed — $RUN_ID**
 
 **Result:** FAILED after $MAX_ITERS/$MAX_ITERS iterations exhausted
 **Model:** $MODEL

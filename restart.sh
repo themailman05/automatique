@@ -31,7 +31,7 @@ cat "$ACTIVE_FILE" | python3 -c "
 import json, sys
 jobs = json.load(sys.stdin)
 for j in jobs:
-    print(f'     - {j[\"name\"]}: task={j[\"task\"]} trello={j.get(\"trello\",\"none\")}')
+    print(f'     - {j[\"name\"]}: task={j[\"task\"]} bead={j.get(\"issue\",\"none\")}')
 "
 
 # ── Clean up stale branches ──────────────────────────────────────────────────
@@ -60,12 +60,12 @@ factory = '$FACTORY_DIR'
 for j in jobs:
     task = j['task']
     repo = j['repo']
-    trello = j.get('trello', '')
+    issue = j.get('issue', '')
     name = j['name']
 
     args = [f'{factory}/ralph.sh', task, '--repo', repo]
-    if trello:
-        args += ['--trello-card', trello]
+    if issue:
+        args += ['--issue', issue]
 
     log = f'{factory}/runs/restart-{name}.log'
     print(f'     🏭 {name} → {log}')

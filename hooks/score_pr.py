@@ -4,7 +4,7 @@ PR Scorer — evaluates factory output against original task criteria.
 
 Inputs:
   1. Original prompt/message from Liam (what was asked)
-  2. Trello card (acceptance criteria, requirements)
+  2. Beads issue (acceptance criteria, design notes, requirements)
   3. PR diff (what was actually done)
   4. CI results (did it pass?)
 
@@ -102,26 +102,31 @@ if not ci_log:
     for f in sorted(RUN_DIR.glob("checks-iter-*.log")):
         ci_log += f.read_text()[-3000:]
 
-# 3. Trello card (if linked in task)
-trello_info = ""
-# Extract trello URL or card ID from task
-trello_match = re.search(r'trello\.com/c/(\w+)', task_text)
-if not trello_match:
-    trello_match = re.search(r'Card[:\s]+(\w+)', task_text, re.IGNORECASE)
-
-if trello_match:
-    card_id = trello_match.group(1)
+# 3. Beads issue (tracker for this run) — the spec lives in the issue fields.
+#    ralph.sh records the bead id in result.json; the beads workspace lives in
+#    the factory dir (parent of hooks/). Degrades gracefully when bd is absent.
+bead_info = ""
+bead_id = (result.get("bead") or "").strip()
+if bead_id:
     try:
-        api_key = os.environ.get("TRELLO_API_KEY", "")
-        token = os.environ.get("TRELLO_TOKEN", "")
-        if api_key and token:
-            import urllib.request
-            url = f"https://api.trello.com/1/cards/{card_id}?key={api_key}&token={token}&fields=name,desc"
-            with urllib.request.urlopen(url) as resp:
-                card = json.loads(resp.read())
-                trello_info = f"Card: {card.get('name', '')}\n{card.get('desc', '')}"
+        factory_dir = os.environ.get("FACTORY_DIR", str(Path(__file__).resolve().parent.parent))
+        out = subprocess.check_output(
+            ["bd", "-C", factory_dir, "show", bead_id, "--json"],
+            text=True, stderr=subprocess.DEVNULL, timeout=30)
+        data = json.loads(out)
+        issue = data[0] if isinstance(data, list) and data else data
+        parts = [f"Bead {bead_id} ({issue.get('issue_type', 'task')}, status: {issue.get('status', '?')})"]
+        for label, key in [("Description", "description"), ("Design Notes", "design"),
+                           ("Acceptance Criteria", "acceptance_criteria"), ("Notes", "notes")]:
+            v = (issue.get(key) or "").strip()
+            if v:
+                parts.append(f"**{label}:** {v}")
+        labels = issue.get("labels") or []
+        if labels:
+            parts.append("**Labels:** " + ", ".join(labels))
+        bead_info = "\n".join(parts)
     except Exception as e:
-        print(f"  ⚠️  Could not fetch Trello card: {e}")
+        print(f"  ⚠️  Could not fetch bead {bead_id}: {e}")
 
 # ── Build scoring prompt ─────────────────────────────────────────────────────
 
@@ -130,8 +135,8 @@ scoring_prompt = f"""You are evaluating a code PR produced by an automated softw
 ## Original Task
 {task_text}
 
-## Trello Card Context
-{trello_info or "(no Trello card linked)"}
+## Beads Issue Context
+{bead_info or "(no beads issue linked — task file is the spec)"}
 
 ## PR Diff Summary
 {diff_stat}
@@ -248,7 +253,7 @@ logger = init_logger(project=PROJECT)
 logger.log(
     input={
         "task": task_text[:5000],
-        "trello": trello_info[:2000],
+        "bead": bead_info[:2000],
     },
     output={
         "status": status,

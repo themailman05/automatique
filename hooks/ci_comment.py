@@ -10,8 +10,6 @@ Environment:
   PR_NUMBER            — PR number
   PR_BRANCH            — branch name
   BRAINTRUST_API_KEY   — for scoring + logging
-  TRELLO_API_KEY       — optional, for card context
-  TRELLO_TOKEN         — optional
   BRAINTRUST_CC_PROJECT — project name (default: Factory)
 """
 import json
@@ -77,22 +75,13 @@ task_match = re.search(r'### Task\s*\n(.*?)(?:\n---|\Z)', pr_body, re.DOTALL)
 if task_match:
     task_text = task_match.group(1).strip()
 
-# Try to get Trello card context
-trello_info = ""
-trello_match = re.search(r'trello\.com/c/(\w+)', pr_body)
-if trello_match:
-    card_id = trello_match.group(1)
-    try:
-        api_key = os.environ.get("TRELLO_API_KEY", "")
-        token = os.environ.get("TRELLO_TOKEN", "")
-        if api_key and token:
-            import urllib.request
-            url = f"https://api.trello.com/1/cards/{card_id}?key={api_key}&token={token}&fields=name,desc"
-            with urllib.request.urlopen(url) as resp:
-                card = json.loads(resp.read())
-                trello_info = f"Card: {card.get('name', '')}\n{card.get('desc', '')}"
-    except Exception:
-        pass
+# Beads tracker reference — ralph.sh embeds the issue id in the PR body.
+# (Runs in CI without access to the beads DB, so this is display-only; the
+# full spec — including acceptance criteria — lives in the ### Task section.)
+bead_ref = ""
+bead_match = re.search(r'Tracker issue:\s*`?([\w-]+)`?', pr_body)
+if bead_match:
+    bead_ref = bead_match.group(1)
 
 # ── Score with LLM ───────────────────────────────────────────────────────────
 
@@ -101,8 +90,8 @@ scoring_prompt = f"""You are evaluating a code PR produced by an automated softw
 ## Original Task
 {task_text}
 
-## Trello Card
-{trello_info or "(no Trello card linked)"}
+## Beads Tracker
+{('Issue: ' + bead_ref) if bead_ref else '(no beads issue linked)'}
 
 ## PR: {pr_title}
 {diff_stat}
@@ -174,7 +163,7 @@ verdict = scores_json.get("verdict", "UNKNOWN")
 
 logger = braintrust.init_logger(project=PROJECT)
 span = logger.log(
-    input={"task": task_text[:5000], "trello": trello_info[:2000], "pr_title": pr_title},
+    input={"task": task_text[:5000], "bead": bead_ref, "pr_title": pr_title},
     output={"verdict": verdict, "pr": f"https://github.com/{REPO_SLUG}/pull/{PR_NUMBER}", "ci": ci_summary},
     scores=scores,
     metadata={
