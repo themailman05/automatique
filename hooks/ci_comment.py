@@ -111,8 +111,9 @@ Score this PR on the following dimensions (0.0 to 1.0 each):
 1. **requirements_met**: Did the PR address ALL requirements listed in the task?
 2. **acceptance_criteria**: Did the PR meet the stated acceptance criteria?
 3. **no_regressions**: Did the PR avoid the "DO NOT" items and not break existing functionality?
-4. **code_quality**: Is the code well-structured, idiomatic, and maintainable?
-5. **completeness**: Is this a complete solution or partial/WIP?
+4. **correctness**: Is the implementation actually correct — does it do what the spec asks, handle edge cases, no bugs or half-wired logic?
+5. **code_quality**: Is the code well-structured, idiomatic, and maintainable?
+6. **completeness**: Is this a complete solution or partial/WIP?
 
 Respond in JSON:
 ```json
@@ -120,6 +121,7 @@ Respond in JSON:
   "requirements_met": {{"score": 0.0, "reason": "..."}},
   "acceptance_criteria": {{"score": 0.0, "reason": "..."}},
   "no_regressions": {{"score": 0.0, "reason": "..."}},
+  "correctness": {{"score": 0.0, "reason": "..."}},
   "code_quality": {{"score": 0.0, "reason": "..."}},
   "completeness": {{"score": 0.0, "reason": "..."}},
   "overall": {{"score": 0.0, "reason": "one-line summary"}},
@@ -127,7 +129,7 @@ Respond in JSON:
 }}
 ```
 
-Overall = weighted avg: requirements_met (30%), acceptance_criteria (25%), no_regressions (20%), code_quality (10%), completeness (15%).
+Overall = weighted avg: requirements_met (25%), correctness (25%), acceptance_criteria (15%), no_regressions (15%), completeness (10%), code_quality (10%).
 PASS if >= 0.7, NEEDS_WORK if >= 0.4, FAIL otherwise.
 """
 
@@ -152,7 +154,7 @@ scores_json = json.loads(json_match.group(1) if json_match else raw)
 
 scores = {}
 reasons = {}
-for key in ["requirements_met", "acceptance_criteria", "no_regressions", "code_quality", "completeness", "overall"]:
+for key in ["requirements_met", "acceptance_criteria", "no_regressions", "correctness", "code_quality", "completeness", "overall"]:
     entry = scores_json.get(key, {})
     scores[key] = float(entry.get("score", 0.0))
     reasons[key] = entry.get("reason", "")
@@ -200,6 +202,7 @@ comment = f"""## 🏭 L'Automatique — PR Evaluation
 | Requirements Met | `{score_bar(scores['requirements_met'])}` {scores['requirements_met']:.1f} | {reasons.get('requirements_met', '')} |
 | Acceptance Criteria | `{score_bar(scores['acceptance_criteria'])}` {scores['acceptance_criteria']:.1f} | {reasons.get('acceptance_criteria', '')} |
 | No Regressions | `{score_bar(scores['no_regressions'])}` {scores['no_regressions']:.1f} | {reasons.get('no_regressions', '')} |
+| Correctness | `{score_bar(scores['correctness'])}` {scores['correctness']:.1f} | {reasons.get('correctness', '')} |
 | Code Quality | `{score_bar(scores['code_quality'])}` {scores['code_quality']:.1f} | {reasons.get('code_quality', '')} |
 | Completeness | `{score_bar(scores['completeness'])}` {scores['completeness']:.1f} | {reasons.get('completeness', '')} |
 

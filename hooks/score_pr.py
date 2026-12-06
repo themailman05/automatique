@@ -166,9 +166,11 @@ Score this PR on the following dimensions. For each, provide a score from 0.0 to
 
 3. **no_regressions**: Did the PR avoid the "DO NOT" items? Did it avoid breaking existing functionality? (1.0 = clean, 0.0 = introduced regressions)
 
-4. **code_quality**: Is the code well-structured, idiomatic, and maintainable? (1.0 = excellent, 0.5 = acceptable, 0.0 = poor)
+4. **correctness**: Is the implementation actually correct? Does it do what the spec asks, handle edge cases, and contain no bugs, dead paths, or half-wired logic? (1.0 = correct and robust, 0.5 = works but with gaps, 0.0 = incorrect)
 
-5. **completeness**: Is this a complete solution or a partial/WIP? (1.0 = fully complete, 0.5 = mostly done, 0.0 = barely started)
+5. **code_quality**: Is the code well-structured, idiomatic, and maintainable? (1.0 = excellent, 0.5 = acceptable, 0.0 = poor)
+
+6. **completeness**: Is this a complete solution or a partial/WIP? (1.0 = fully complete, 0.5 = mostly done, 0.0 = barely started)
 
 Respond in JSON format:
 ```json
@@ -176,6 +178,7 @@ Respond in JSON format:
   "requirements_met": {{"score": 0.0, "reason": "..."}},
   "acceptance_criteria": {{"score": 0.0, "reason": "..."}},
   "no_regressions": {{"score": 0.0, "reason": "..."}},
+  "correctness": {{"score": 0.0, "reason": "..."}},
   "code_quality": {{"score": 0.0, "reason": "..."}},
   "completeness": {{"score": 0.0, "reason": "..."}},
   "overall": {{"score": 0.0, "reason": "one-line summary"}},
@@ -183,7 +186,7 @@ Respond in JSON format:
 }}
 ```
 
-The overall score should be a weighted average: requirements_met (30%), acceptance_criteria (25%), no_regressions (20%), code_quality (10%), completeness (15%).
+The overall score should be a weighted average: requirements_met (25%), correctness (25%), acceptance_criteria (15%), no_regressions (15%), completeness (10%), code_quality (10%).
 Set verdict to PASS if overall >= 0.7, NEEDS_WORK if >= 0.4, FAIL otherwise.
 """
 
@@ -235,7 +238,7 @@ else:
 
 scores = {}
 reasons = {}
-for key in ["requirements_met", "acceptance_criteria", "no_regressions", "code_quality", "completeness", "overall"]:
+for key in ["requirements_met", "acceptance_criteria", "no_regressions", "correctness", "code_quality", "completeness", "overall"]:
     entry = scores_json.get(key, {})
     scores[key] = float(entry.get("score", 0.0))
     reasons[key] = entry.get("reason", "")
