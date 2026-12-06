@@ -67,7 +67,7 @@ try:
     diff_content = subprocess.check_output(
         ["git", "-C", REPO, "diff", "origin/master...HEAD"],
         text=True, stderr=subprocess.DEVNULL
-    )[:12000]
+    )[:80000]  # Cap at 80k chars; basalt serves 131k ctx
 except Exception as e:
     print(f"⚠️  Could not get diff: {e}", file=sys.stderr)
 

@@ -89,7 +89,7 @@ try:
     diff_content = subprocess.check_output(
         ["git", "-C", REPO, "diff", f"{BASE}...{branch}"],
         text=True, stderr=subprocess.DEVNULL
-    )[:15000]  # Cap at 15k chars for LLM context
+    )[:80000]  # Cap at 80k chars; basalt serves 131k ctx, prompt totals ~92k
 except Exception as e:
     print(f"  ⚠️  Could not get diff: {e}")
 
@@ -143,7 +143,7 @@ scoring_prompt = f"""You are evaluating a code PR produced by an automated softw
 
 ## PR Diff (truncated)
 ```diff
-{diff_content[:10000]}
+{diff_content[:80000]}
 ```
 
 ## CI/Check Results
