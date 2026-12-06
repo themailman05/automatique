@@ -665,6 +665,13 @@ EOF
     # ── Review & score gate: CI green is necessary, not sufficient ──
     echo ""
     echo "  🔍 CI green — review & score gate (bar: ${REVIEW_GATE}/1.0)..."
+    # Score hooks read result.json, which is only written after the loop ends.
+    # Write a provisional one at gate time so the gate can actually score the PR.
+    if [[ ! -f "$LOG_DIR/result.json" ]]; then
+      cat > "$LOG_DIR/result.json" <<EOF
+{"run_id":"$RUN_ID","status":"review","iterations":$ITER,"max_iters":$MAX_ITERS,"branch":"$BRANCH","pr":"${PR_URL:-none}","model":"$MODEL","bead":"$BEADS_ISSUE"}
+EOF
+    fi
     run_eval
     GATE_OUT="$("$SCRIPT_DIR/hooks/review_gate.py" "$LOG_DIR/score.json" "$REVIEW_GATE" 2>/dev/null)" || GATE_OUT="NOSCORE|review_gate.py failed"
     GATE_DECISION="${GATE_OUT%%|*}"
