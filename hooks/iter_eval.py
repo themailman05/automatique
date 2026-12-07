@@ -220,13 +220,13 @@ try:
     verdict = final.get("verdict", "UNKNOWN")
     overall = final.get("overall", {})
     md_lines = [
-        f"**Verdict:** {verdict} ({overall.get('score', 0):.1f}/1.0) — {len(model_results)} models",
+        f"**Verdict (advisory — the review gate decides):** {verdict} ({overall.get('score', 0):.2f}/1.0) — {len(model_results)} models",
         f"**Summary:** {overall.get('reason', 'N/A')}",
         "",
     ]
     for dim in ["requirements_met", "acceptance_criteria", "no_regressions", "code_quality", "completeness"]:
         s = final.get(dim, {})
-        md_lines.append(f"- **{dim}**: {s.get('score', 0):.1f} — {s.get('reason', 'N/A')}")
+        md_lines.append(f"- **{dim}**: {s.get('score', 0):.2f} — {s.get('reason', 'N/A')}")
 
     print(json.dumps({"scores": final, "markdown": "\n".join(md_lines)}))
 

@@ -57,8 +57,8 @@ def main() -> int:
         "CODE REVIEW — BELOW THE QUALITY GATE. The previous iteration's work passed CI",
         "but was scored below the bar. Address EVERY finding below, then resubmit.",
         "",
-        f"Verdict: {verdict} | overall: {overall:.1f}/1.0 | gate: {gate:.1f}/1.0",
-        f"(gate requires: verdict PASS, overall >= {gate}, completeness >= {gate}, correctness >= {gate})",
+        f"Gate verdict: FAIL | overall: {overall:.2f}/1.0 | bar: {gate:.2f}/1.0",
+        f"(gate requires: overall >= {gate:.2f}, completeness >= {gate:.2f}, correctness >= {gate:.2f})",
         "",
         "Findings by dimension:",
     ]
@@ -67,7 +67,7 @@ def main() -> int:
         if k in sc:
             v = f(k)
             mark = "ok " if v >= gate else "FIX"
-            lines.append(f"- [{mark}] {k}: {v:.1f}/1.0 — {reasons.get(k, '')}")
+            lines.append(f"- [{mark}] {k}: {v:.2f}/1.0 — {reasons.get(k, '')}")
     if reasons.get("overall"):
         lines.append(f"- [summary] {reasons['overall']}")
     lines += ["",

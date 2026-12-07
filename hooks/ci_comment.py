@@ -24,6 +24,12 @@ from braintrust import wrap_openai
 from openai import OpenAI
 
 PROJECT = os.environ.get("BRAINTRUST_CC_PROJECT", "Factory")
+# Quality bar (RALPH_SCORE_GATE). The verdict is derived from these numbers,
+# not from the judge's coarse PASS/FAIL label (2026-12-07 contradiction fix).
+try:
+    GATE = float(os.environ.get("RALPH_SCORE_GATE", "1.0"))
+except ValueError:
+    GATE = 1.0
 REPO_SLUG = os.environ.get("GITHUB_REPOSITORY", "")
 PR_NUMBER = os.environ.get("PR_NUMBER", "")
 PR_BRANCH = os.environ.get("PR_BRANCH", "")
@@ -130,7 +136,7 @@ Respond in JSON:
 ```
 
 Overall = weighted avg: requirements_met (25%), correctness (25%), acceptance_criteria (15%), no_regressions (15%), completeness (10%), code_quality (10%).
-PASS if >= 0.7, NEEDS_WORK if >= 0.4, FAIL otherwise.
+Set verdict to PASS only if overall >= {GATE:.2f} AND completeness >= {GATE:.2f} AND correctness >= {GATE:.2f} (the factory quality bar); otherwise NEEDS_WORK. The verdict field is advisory — a deterministic gate re-checks the numbers, so score honestly.
 """
 
 client = wrap_openai(OpenAI(
@@ -159,7 +165,15 @@ for key in ["requirements_met", "acceptance_criteria", "no_regressions", "correc
     scores[key] = float(entry.get("score", 0.0))
     reasons[key] = entry.get("reason", "")
 
-verdict = scores_json.get("verdict", "UNKNOWN")
+judge_verdict = scores_json.get("verdict", "UNKNOWN")
+
+# Deterministic gate verdict from the numbers: the judge's coarse label used to
+# be printed as "the verdict", so a 0.87 score against a 0.90 bar displayed
+# "verdict PASS ... BELOW BAR" — self-contradictory on PRs and in traces.
+overall_v = scores.get("overall", 0.0)
+comp_v = scores.get("completeness", overall_v)
+corr_v = scores.get("correctness", overall_v)
+verdict = "PASS" if (overall_v >= GATE and comp_v >= GATE and corr_v >= GATE) else "FAIL"
 
 # ── Log to Braintrust ────────────────────────────────────────────────────────
 
@@ -174,6 +188,8 @@ span = logger.log(
         "branch": PR_BRANCH,
         "run_url": RUN_URL,
         "reasons": reasons,
+        "gate": GATE,
+        "judge_verdict": judge_verdict,
     },
 )
 
@@ -191,7 +207,7 @@ def score_bar(score):
 
 comment = f"""## 🏭 L'Automatique — PR Evaluation
 
-{verdict_emoji} **Verdict: {verdict}** (overall: {scores['overall']:.1f}/1.0)
+{verdict_emoji} **Gate verdict: {verdict}** (overall: {scores['overall']:.2f}/1.0, bar {GATE:.2f}) — judge label: {judge_verdict} (advisory)
 
 > {reasons.get('overall', '')}
 
@@ -199,12 +215,12 @@ comment = f"""## 🏭 L'Automatique — PR Evaluation
 
 | Criteria | Score | Detail |
 |----------|-------|--------|
-| Requirements Met | `{score_bar(scores['requirements_met'])}` {scores['requirements_met']:.1f} | {reasons.get('requirements_met', '')} |
-| Acceptance Criteria | `{score_bar(scores['acceptance_criteria'])}` {scores['acceptance_criteria']:.1f} | {reasons.get('acceptance_criteria', '')} |
-| No Regressions | `{score_bar(scores['no_regressions'])}` {scores['no_regressions']:.1f} | {reasons.get('no_regressions', '')} |
-| Correctness | `{score_bar(scores['correctness'])}` {scores['correctness']:.1f} | {reasons.get('correctness', '')} |
-| Code Quality | `{score_bar(scores['code_quality'])}` {scores['code_quality']:.1f} | {reasons.get('code_quality', '')} |
-| Completeness | `{score_bar(scores['completeness'])}` {scores['completeness']:.1f} | {reasons.get('completeness', '')} |
+| Requirements Met | `{score_bar(scores['requirements_met'])}` {scores['requirements_met']:.2f} | {reasons.get('requirements_met', '')} |
+| Acceptance Criteria | `{score_bar(scores['acceptance_criteria'])}` {scores['acceptance_criteria']:.2f} | {reasons.get('acceptance_criteria', '')} |
+| No Regressions | `{score_bar(scores['no_regressions'])}` {scores['no_regressions']:.2f} | {reasons.get('no_regressions', '')} |
+| Correctness | `{score_bar(scores['correctness'])}` {scores['correctness']:.2f} | {reasons.get('correctness', '')} |
+| Code Quality | `{score_bar(scores['code_quality'])}` {scores['code_quality']:.2f} | {reasons.get('code_quality', '')} |
+| Completeness | `{score_bar(scores['completeness'])}` {scores['completeness']:.2f} | {reasons.get('completeness', '')} |
 
 ### CI Status
 {ci_summary}
@@ -224,4 +240,4 @@ subprocess.run(
 )
 
 print(f"✅ Posted eval comment on PR #{PR_NUMBER}")
-print(f"   Verdict: {verdict} ({scores['overall']:.1f})")
+print(f"   Verdict: {verdict} ({scores['overall']:.2f})")

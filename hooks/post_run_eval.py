@@ -22,7 +22,8 @@ if not RUN_DIR or not (RUN_DIR / "result.json").exists():
 
 PROJECT = os.environ.get("BRAINTRUST_CC_PROJECT", "Factory")
 DATASET_NAME = "factory-runs"
-REPO = os.environ.get("RALPH_REPO", os.path.expanduser("~/src/flowstate"))
+REPO = sys.argv[2] if len(sys.argv) > 2 else os.environ.get(
+    "RALPH_REPO", os.path.expanduser("~/src/flowstate"))
 
 # ── Load run data ─────────────────────────────────────────────────────────────
 
@@ -35,6 +36,48 @@ status = result["status"]
 iters = int(result["iterations"])
 branch = result.get("branch", "")
 pr = result.get("pr", "")
+
+
+def _branch_exists(repo: str, br: str) -> bool:
+    try:
+        subprocess.check_output(["git", "-C", repo, "rev-parse", "--verify", br],
+                                text=True, stderr=subprocess.DEVNULL)
+        return True
+    except Exception:
+        return False
+
+
+def _base_ref(repo: str) -> str:
+    """Resolve the repo's default-branch ref (surplus-scout: main, flowstate: master)."""
+    try:
+        ref = subprocess.check_output(
+            ["git", "-C", repo, "symbolic-ref", "refs/remotes/origin/HEAD"],
+            text=True, stderr=subprocess.DEVNULL).strip()
+        if ref:
+            return ref
+    except Exception:
+        pass
+    for cand in ("origin/main", "origin/master"):
+        try:
+            subprocess.check_output(["git", "-C", repo, "rev-parse", "--verify", cand],
+                                    text=True, stderr=subprocess.DEVNULL)
+            return cand
+        except Exception:
+            continue
+    return "origin/master"
+
+
+# If the configured repo doesn't carry the run's branch, infer the repo from the
+# PR URL (~/src/<repo>). 2026-12-07: runs dispatched without RALPH_REPO exported
+# silently diffed the wrong repo -> bogus "diff=1.0 (0 lines)" in Braintrust.
+if branch and not _branch_exists(REPO, branch):
+    m = re.search(r"github\.com/[^/]+/([^/]+)/pull/\d+", pr or "")
+    if m:
+        cand = os.path.expanduser(f"~/src/{m.group(1)}")
+        if _branch_exists(cand, branch):
+            REPO = cand
+
+BASE = _base_ref(REPO)
 
 # ── Scoring ───────────────────────────────────────────────────────────────────
 
@@ -55,7 +98,7 @@ diff_lines = 0
 diff_content = ""
 try:
     stat_output = subprocess.check_output(
-        ["git", "-C", REPO, "diff", f"origin/master...{branch}", "--stat"],
+        ["git", "-C", REPO, "diff", f"{BASE}...{branch}", "--stat"],
         text=True, stderr=subprocess.DEVNULL
     )
     # Parse "X insertions(+), Y deletions(-)"
@@ -66,7 +109,7 @@ try:
     diff_lines = insertions + deletions
 
     diff_content = subprocess.check_output(
-        ["git", "-C", REPO, "diff", f"origin/master...{branch}"],
+        ["git", "-C", REPO, "diff", f"{BASE}...{branch}"],
         text=True, stderr=subprocess.DEVNULL
     )
 except Exception:
@@ -162,7 +205,7 @@ if check_file.exists():
 diff_summary = ""
 try:
     diff_summary = subprocess.check_output(
-        ["git", "-C", REPO, "diff", f"origin/master...{branch}", "--stat"],
+        ["git", "-C", REPO, "diff", f"{BASE}...{branch}", "--stat"],
         text=True, stderr=subprocess.DEVNULL
     )[:2000]
 except Exception:

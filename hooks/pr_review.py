@@ -38,16 +38,17 @@ def fmt_body(s: dict, gate: float) -> str:
     corr = f("correctness") if "correctness" in sc else overall
     cleared = verdict == "PASS" and overall >= gate and comp >= gate and corr >= gate
 
+    # Never print the judge's coarse verdict next to the gate decision — that is
+    # how "BELOW BAR — verdict PASS, overall 0.87 (bar 0.9)" contradictions happen.
     if cleared:
-        head = (f"✅ **Factory review gate: CLEARED** — verdict {verdict}, "
-                f"overall {overall:.2f}/1.0 (bar {gate:.1f}).")
+        head = (f"✅ **Factory review gate: CLEARED** — overall {overall:.2f}/1.0 "
+                f"(bar {gate:.2f}).")
     else:
-        head = (f"🤖 **Factory review gate: BELOW BAR** — verdict {verdict}, "
-                f"overall {overall:.2f}/1.0 (bar {gate:.1f}). "
-                f"Run bounced for another iteration; findings below.")
+        head = (f"🤖 **Factory review gate: BELOW BAR** — overall {overall:.2f}/1.0 "
+                f"(bar {gate:.2f}). Run bounced for another iteration; findings below.")
 
     lines = [head, "",
-             f"Gate requires: verdict PASS, overall >= {gate}, completeness >= {gate}, correctness >= {gate}.",
+             f"Gate requires: overall >= {gate:.2f}, completeness >= {gate:.2f}, correctness >= {gate:.2f} — the verdict is derived from these numbers.",
              "",
              "| Dimension | Score | |",
              "|---|---|---|"]
@@ -55,21 +56,20 @@ def fmt_body(s: dict, gate: float) -> str:
         if k in sc:
             v = f(k)
             mark = "✅" if v >= gate else "🔧"
-            lines.append(f"| {k} | {v:.1f}/1.0 | {mark} |")
-    lines.append(f"| **overall** | **{overall:.1f}/1.0** |  |")
+            lines.append(f"| {k} | {v:.2f}/1.0 | {mark} |")
+    lines.append(f"| **overall** | **{overall:.2f}/1.0** |  |")
     lines += ["", "**Findings:**", ""]
     for k in DIMS:
         if k in sc and reasons.get(k):
             mark = "✅" if f(k) >= gate else "🔧"
-            lines.append(f"- {mark} **{k}** ({f(k):.1f}/1.0): {reasons[k]}")
+            lines.append(f"- {mark} **{k}** ({f(k):.2f}/1.0): {reasons[k]}")
     if reasons.get("overall"):
         lines += ["", f"**Summary:** {reasons['overall']}"]
     if not cleared:
         lines += ["", "_Do NOT weaken tests, suppress checks, or delete acceptance "
-                  "criteria to chase the score — fix the substance._",
-                  "", f"_Scorer: {s.get('scorer', 'llm-pr-scorer')} · run: {s.get('run_id', '?')}_"]
-    else:
-        lines += ["", f"_Scorer: {s.get('scorer', 'llm-pr-scorer')} · run: {s.get('run_id', '?')}_"]
+                  "criteria to chase the score — fix the substance._", ""]
+    lines += [f"_Scorer: {s.get('scorer', 'llm-pr-scorer')} · gate: {gate:.2f} · "
+              f"judge label: {s.get('judge_verdict', verdict)} · run: {s.get('run_id', '?')}_"]
     return "\n".join(lines)
 
 

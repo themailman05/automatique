@@ -33,6 +33,14 @@ if not RUN_DIR or not (RUN_DIR / "result.json").exists():
 
 PROJECT = os.environ.get("BRAINTRUST_CC_PROJECT", "Factory")
 
+# Quality bar the review gate enforces (ralph.sh exports RALPH_SCORE_GATE from
+# factory/.env). The verdict written to score.json is derived from this number,
+# NOT from the judge's coarse PASS/FAIL label.
+try:
+    GATE = float(os.environ.get("RALPH_SCORE_GATE", "1.0"))
+except ValueError:
+    GATE = 1.0
+
 # ── Load run data ─────────────────────────────────────────────────────────────
 
 # result.json may contain raw control chars (harness-written); be lenient.
@@ -57,6 +65,74 @@ def _repo_from_pr() -> str:
     return cand if os.path.isdir(os.path.join(cand, ".git")) else ""
 
 REPO = _repo_from_pr() or os.environ.get("RALPH_REPO", os.path.expanduser("~/src/flowstate"))
+
+# ── Diff budget management ────────────────────────────────────────────────────
+# A flat char cap (the old [:80000]) silently dropped whole files — usually the
+# tests — and the judge then docked acceptance scores for things it literally
+# could not see ("cannot be fully verified from the diff alone", 12/6).
+# Select whole files by priority (tests > source > everything else) within the
+# same budget, and explicitly list what was omitted so the judge knows the
+# omission is a display-budget artifact, not missing work.
+DIFF_BUDGET = 80000  # chars; basalt serves 131k ctx, prompt totals ~92k
+
+
+def _diff_file_path(chunk: str) -> str:
+    first = chunk.splitlines()[0] if chunk else ""
+    if " b/" in first:
+        return first.split(" b/", 1)[1].strip()
+    return first.replace("diff --git ", "", 1).strip()
+
+
+def _diff_file_priority(path: str) -> int:
+    pl = path.lower()
+    name = pl.rsplit("/", 1)[-1]
+    if name in {"package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock",
+                "uv.lock", "cargo.lock", "go.sum", "gemfile.lock", "composer.lock",
+                "mix.lock"}:
+        return -1  # generated lockfiles: never worth budget
+    if ("/test" in pl or pl.startswith("tests/") or name.startswith("test_")
+            or name.endswith(("_test.py", "_test.js", ".test.js", ".test.ts",
+                              ".spec.js", ".spec.ts"))
+            or "/spec/" in pl):
+        return 3  # tests first — they are the acceptance evidence
+    if pl.startswith(("src/", "app/", "lib/", "web/")) or name.endswith((".py", ".js", ".ts", ".html", ".css")):
+        return 2
+    return 1  # docs, configs, misc
+
+
+def select_diff_files(diff_text: str, budget: int = DIFF_BUDGET) -> tuple[str, list[str]]:
+    """Split a unified diff into per-file chunks; keep whole files by priority
+    (tests first) within budget. Returns (diff_text, omitted_paths)."""
+    if len(diff_text) <= budget:
+        return diff_text, []
+    chunks: list[str] = []
+    cur: list[str] = []
+    for line in diff_text.splitlines(keepends=True):
+        if line.startswith("diff --git ") and cur:
+            chunks.append("".join(cur))
+            cur = [line]
+        else:
+            cur.append(line)
+    if cur:
+        chunks.append("".join(cur))
+    order = sorted(range(len(chunks)),
+                   key=lambda i: (-_diff_file_priority(_diff_file_path(chunks[i])), i))
+    keep: list[int] = []
+    omitted: list[str] = []
+    used = 0
+    for i in order:
+        if used + len(chunks[i]) <= budget:
+            keep.append(i)
+            used += len(chunks[i])
+        else:
+            omitted.append(_diff_file_path(chunks[i]))
+    if not keep:
+        # Single monster file larger than budget: show at least its head.
+        top = max(order, key=lambda i: _diff_file_priority(_diff_file_path(chunks[i])))
+        return chunks[top][:budget], omitted
+    keep.sort()
+    return "".join(chunks[i] for i in keep), omitted
+
 
 # ── Gather evidence ──────────────────────────────────────────────────────────
 
@@ -85,6 +161,7 @@ if not _ref_exists(BASE):
 # false 0.1 FAILs on 12/6 (run 20261206-185833-def6e4).
 diff_content = ""
 diff_stat = ""
+diff_omitted: list[str] = []
 _diff_ok = False
 if branch and REPO:
     try:
@@ -95,7 +172,8 @@ if branch and REPO:
         diff_content = subprocess.check_output(
             ["git", "-C", REPO, "diff", f"{BASE}...{branch}"],
             text=True, stderr=subprocess.DEVNULL
-        )[:80000]  # Cap at 80k chars; basalt serves 131k ctx, prompt totals ~92k
+        )
+        diff_content, diff_omitted = select_diff_files(diff_content)
         _diff_ok = bool(diff_content.strip())
     except Exception as e:
         print(f"  ⚠️  Local diff unavailable: {e}")
@@ -103,7 +181,8 @@ if not _diff_ok and pr_url:
     try:
         gh_diff = subprocess.check_output(
             ["gh", "pr", "diff", pr_url], text=True, stderr=subprocess.DEVNULL
-        )[:80000]
+        )
+        gh_diff, diff_omitted = select_diff_files(gh_diff)
         gh_stat = subprocess.check_output(
             ["gh", "pr", "view", pr_url, "--json", "additions,deletions",
              "--jq", '"\\(.additions) additions, \\(.deletions) deletions"'],
@@ -156,6 +235,21 @@ if bead_id:
 
 # ── Build scoring prompt ─────────────────────────────────────────────────────
 
+if diff_omitted:
+    diff_scope_note = f" (files selected by priority — tests and source first; budget {DIFF_BUDGET} chars)"
+    diff_omitted_note = (
+        "\n## Files NOT shown in the diff above (diff display budget)\n"
+        + "\n".join(f"- {p}" for p in diff_omitted)
+        + "\n\nThese files are part of the PR. They were excluded from the diff view only to fit the "
+        "judge context budget — do NOT treat them as missing, and do NOT deduct points for their unseen "
+        "content. If an acceptance criterion can only be verified from one of these files, mark it "
+        "'unverifiable from provided diff' rather than failing it; weigh the visible evidence "
+        "(including the tests shown above) for everything else."
+    )
+else:
+    diff_scope_note = " (complete)"
+    diff_omitted_note = ""
+
 scoring_prompt = f"""You are evaluating a code PR produced by an automated software factory.
 
 ## Original Task
@@ -167,10 +261,11 @@ scoring_prompt = f"""You are evaluating a code PR produced by an automated softw
 ## PR Diff Summary
 {diff_stat}
 
-## PR Diff (truncated)
+## PR Diff{diff_scope_note}
 ```diff
-{diff_content[:80000]}
+{diff_content}
 ```
+{diff_omitted_note}
 
 ## CI/Check Results
 ```
@@ -213,7 +308,7 @@ Respond in JSON format:
 ```
 
 The overall score should be a weighted average: requirements_met (25%), correctness (25%), acceptance_criteria (15%), no_regressions (15%), completeness (10%), code_quality (10%).
-Set verdict to PASS if overall >= 0.7, NEEDS_WORK if >= 0.4, FAIL otherwise.
+Set verdict to PASS only if overall >= {GATE:.2f} AND completeness >= {GATE:.2f} AND correctness >= {GATE:.2f} (the factory quality bar); otherwise NEEDS_WORK. A deterministic gate re-checks these numbers before the run proceeds, so score honestly — never inflate to please.
 """
 
 # ── Call LLM scorer via Braintrust ────────────────────────────────────────────
@@ -306,12 +401,20 @@ for key in ["requirements_met", "acceptance_criteria", "no_regressions", "correc
     scores[key] = float(entry.get("score", 0.0))
     reasons[key] = entry.get("reason", "")
 
-verdict = scores_json.get("verdict", "UNKNOWN")
+judge_verdict = scores_json.get("verdict", "UNKNOWN")
+
+# Deterministic gate verdict: the bar is numeric (overall/completeness/correctness
+# >= gate), not the judge's coarse label. 2026-12-07: judge label "PASS" at 0.87
+# against a 0.90 bar made PR comments and Braintrust traces contradict the gate.
+overall_v = scores.get("overall", 0.0)
+comp_v = scores.get("completeness", overall_v)
+corr_v = scores.get("correctness", overall_v)
+verdict = "PASS" if (overall_v >= GATE and comp_v >= GATE and corr_v >= GATE) else "FAIL"
 
 print(f"  📊 Scores:")
 for k, v in scores.items():
-    print(f"     {k}: {v:.1f} — {reasons.get(k, '')}")
-print(f"  🏷️  Verdict: {verdict}")
+    print(f"     {k}: {v:.2f} — {reasons.get(k, '')}")
+print(f"  🏷️  Verdict: {verdict} (gate {GATE:.2f}; judge label: {judge_verdict})")
 
 # ── Log to Braintrust ────────────────────────────────────────────────────────
 
@@ -335,6 +438,8 @@ logger.log(
         "scorer": "llm-pr-scorer",
         "model": _model,
         "iterations": iters,
+        "gate": GATE,
+        "judge_verdict": judge_verdict,
     },
 )
 
@@ -356,6 +461,8 @@ try:
             "run_id": run_id,
             "scorer": "llm-pr-scorer",
             "reasons": reasons,
+            "gate": GATE,
+            "judge_verdict": judge_verdict,
         },
     )
     experiment.summarize()
@@ -371,6 +478,8 @@ score_result = {
     "scores": scores,
     "reasons": reasons,
     "verdict": verdict,
+    "judge_verdict": judge_verdict,
+    "gate": GATE,
     "scorer": "llm-pr-scorer",
 }
 (RUN_DIR / "score.json").write_text(json.dumps(score_result, indent=2))

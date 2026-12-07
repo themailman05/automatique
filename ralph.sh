@@ -89,6 +89,10 @@ if [[ -f "$SCRIPT_DIR/.env" ]]; then
   set -a; source "$SCRIPT_DIR/.env"; set +a
 fi
 
+# .env may define tunables (e.g. RALPH_SCORE_GATE); re-read them now that it has
+# been sourced — the defaults block above ran before .env was loaded.
+REVIEW_GATE="${RALPH_SCORE_GATE:-1.0}"
+
 # ── Parse args ────────────────────────────────────────────────────────────────
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -116,6 +120,11 @@ while [[ $# -gt 0 ]]; do
       fi ;;
   esac
 done
+
+# Export the repo path for hooks: post_run_eval.py/score_pr.py read RALPH_REPO.
+# 2026-12-07: mechanical eval silently diffed ~/src/flowstate for surplus-scout
+# runs (branch not found -> bogus "diff=1.0 (0 lines)" in Braintrust traces).
+export RALPH_REPO="$REPO"
 
 if [[ -z "$TASK_FILE" && -z "$BEADS_ISSUE" ]]; then
   echo "Usage: ralph.sh <task-file.md> | --issue <bead-id> [--branch NAME] [--max-iters N]" >&2
@@ -444,7 +453,7 @@ run_eval() {
   # 1. Mechanical scorer (build/efficiency/diff/integrity) — logs to Braintrust
   if [[ -n "${BRAINTRUST_API_KEY:-}" && -f "$hooks_dir/post_run_eval.py" ]]; then
     echo "  📊 Running mechanical eval..."
-    "$venv/bin/python3" "$hooks_dir/post_run_eval.py" "$LOG_DIR" || echo "  ⚠️  Mechanical eval failed (non-fatal)"
+    "$venv/bin/python3" "$hooks_dir/post_run_eval.py" "$LOG_DIR" "$REPO" || echo "  ⚠️  Mechanical eval failed (non-fatal)"
   fi
 
   # 2. LLM scorer (requirements/acceptance/regressions/quality/completeness)
@@ -455,7 +464,7 @@ run_eval() {
     # Include verdict in notification
     if [[ -f "$LOG_DIR/score.json" ]]; then
       VERDICT=$(python3 -c "import json; print(json.load(open('$LOG_DIR/score.json'))['verdict'])" 2>/dev/null || echo "UNKNOWN")
-      OVERALL=$(python3 -c "import json; print(f\"{json.load(open('$LOG_DIR/score.json'))['scores']['overall']:.1f}\")" 2>/dev/null || echo "?")
+      OVERALL=$(python3 -c "import json; print(f\"{json.load(open('$LOG_DIR/score.json'))['scores']['overall']:.2f}\")" 2>/dev/null || echo "?")
       echo "  🏷️  Verdict: $VERDICT (overall: $OVERALL)"
     fi
   fi
@@ -464,6 +473,13 @@ run_eval() {
 # ── Main loop ─────────────────────────────────────────────────────────────────
 ITER=0
 FEEDBACK=""
+# Plateau tracking (Liam 12/6): if a scored iteration does not improve on the
+# previous score, grant exactly ONE more iteration, then stop with a note
+# instead of burning the remaining iterations.
+PREV_OVERALL=""
+PLATEAU_STALLS=0
+PLATEAU_GRACE=false
+SCORE_HISTORY=""
 # Seed feedback for retry runs (e.g. a review-gate RETRY body from a prior run).
 # Resolve relative paths against the script dir: cwd is $REPO by this point.
 if [[ -n "${FEEDBACK_FILE:-}" ]]; then
@@ -762,6 +778,14 @@ EOF
     fi
     run_eval
     GATE_OUT="$("$SCRIPT_DIR/hooks/review_gate.py" "$LOG_DIR/score.json" "$REVIEW_GATE" 2>/dev/null)" || GATE_OUT="NOSCORE|review_gate.py failed"
+    # Archive this iteration's score + track trajectory (plateau detection).
+    if [[ -f "$LOG_DIR/score.json" ]]; then
+      cp "$LOG_DIR/score.json" "$LOG_DIR/score-iter-$ITER.json" 2>/dev/null || true
+      CUR_OVERALL=$(python3 -c "import json; print(json.load(open('$LOG_DIR/score.json'))['scores']['overall'])" 2>/dev/null || echo "")
+      if [[ -n "$CUR_OVERALL" ]]; then
+        SCORE_HISTORY="${SCORE_HISTORY:+$SCORE_HISTORY → }$CUR_OVERALL"
+      fi
+    fi
     GATE_DECISION="${GATE_OUT%%|*}"
     GATE_BODY="${GATE_OUT#*|}"
     case "$GATE_DECISION" in
@@ -780,6 +804,47 @@ EOF
         echo "  🔁 Review gate BELOW BAR — sending back to the line (iteration $((ITER + 1)) will address the findings)"
         FEEDBACK="$GATE_BODY"
         STATUS="review"
+        # ── Plateau detection (Liam 12/6): score not improving → one more
+        # iteration, then stop with a note instead of burning the rest. ──
+        if [[ -n "$CUR_OVERALL" && -n "$PREV_OVERALL" ]] \
+           && python3 -c "import sys; sys.exit(0 if float('$CUR_OVERALL') <= float('$PREV_OVERALL') else 1)" 2>/dev/null; then
+          PLATEAU_STALLS=$((PLATEAU_STALLS + 1))
+        else
+          PLATEAU_STALLS=0
+        fi
+        [[ -n "$CUR_OVERALL" ]] && PREV_OVERALL="$CUR_OVERALL"
+
+        if [[ "$PLATEAU_GRACE" == "true" ]]; then
+          # Grace iteration already given and evaluated — still below bar: stop.
+          echo "  📉 Plateau confirmed ($SCORE_HISTORY) — stopping run per policy"
+          STATUS="plateau"
+          FEEDBACK="$GATE_BODY"
+          if [[ -n "$PR_URL" ]]; then
+            "$SCRIPT_DIR/.venv/bin/python3" "${SCRIPT_DIR}/hooks/pr_review.py" \
+              "$LOG_DIR/score.json" "$PR_URL" --gate "$REVIEW_GATE" 2>/dev/null || true
+          fi
+          notify "📉 Factory run stopped — review score plateaued
+
+*${TASK_TITLE}*
+Trajectory: ${SCORE_HISTORY:-n/a} (gate: ${REVIEW_GATE})
+Score is not increasing on this task — flagged for human review on bead ${BEADS_ISSUE:-n/a}.
+PR: ${PR_URL:-none}"
+          beads_comment "📉 **Review score plateau — stopping run $RUN_ID**
+
+**Score trajectory:** ${SCORE_HISTORY:-n/a}
+**Gate:** ${REVIEW_GATE}
+
+The grace iteration did not improve on the previous score. Per policy (Liam 12/6):
+one extra iteration granted after a non-improving score, then stop. **The score is
+not increasing on this task** — needs a different approach or human review before
+re-dispatching."
+          break
+        fi
+
+        if (( PLATEAU_STALLS >= 1 )); then
+          PLATEAU_GRACE=true
+          echo "  📉 Plateau detected ($SCORE_HISTORY) — granting ONE more iteration, then stop if still below bar"
+        fi
         # Surface the findings on the PR itself so a human can see why the run
         # was bounced — every bounce, best-effort (never wedges the loop).
         if [[ -n "$PR_URL" ]]; then
@@ -825,12 +890,12 @@ v = s['verdict']
 o = s['scores']['overall']
 reasons = s.get('reasons', {})
 overall_reason = reasons.get('overall', '')
-print(f'Verdict: {v} ({o:.1f}/1.0)')
+print(f'Verdict: {v} ({o:.2f}/1.0)')
 print(f'{overall_reason}')
 for k in ['requirements_met','acceptance_criteria','no_regressions','correctness','code_quality','completeness']:
     sc = s['scores'].get(k, 0)
     r = reasons.get(k, '')
-    print(f'  {k}: {sc:.1f} — {r}')
+    print(f'  {k}: {sc:.2f} — {r}')
 " 2>/dev/null || echo "Score: unavailable")
   fi
   REVIEW_LINE="$(echo "$SCORE_MSG" | head -1)"
@@ -901,6 +966,15 @@ EOF
   echo ""
   echo "  ⏰ CI TIMED OUT after $ITER iteration(s)"
   beads_comment "⏰ CI timed out after $ITER iteration(s) — run $RUN_ID. PR: $PR_URL"
+
+elif [[ "$STATUS" == "plateau" ]]; then
+  cat > "$LOG_DIR/result.json" <<EOF
+{"run_id":"$RUN_ID","status":"plateau","iterations":$ITER,"max_iters":$MAX_ITERS,"branch":"$BRANCH","pr":"${PR_URL:-none}","model":"$MODEL","bead":"$BEADS_ISSUE","score":$(python3 -c "import json; print(json.load(open('$LOG_DIR/score.json'))['scores']['overall'])" 2>/dev/null || echo "null"),"trajectory":"${SCORE_HISTORY}"}
+EOF
+
+  echo ""
+  echo "  📉 STOPPED after $ITER iteration(s) — score plateaued"
+  echo "  Trajectory: $SCORE_HISTORY"
 
 elif [[ "$STATUS" == "builder_error" ]]; then
   cat > "$LOG_DIR/result.json" <<EOF
