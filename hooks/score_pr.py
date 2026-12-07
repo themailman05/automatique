@@ -78,20 +78,46 @@ if pr_url:
 if not _ref_exists(BASE):
     BASE = "origin/master" if not _ref_exists("origin/main") else "origin/main"
 
-# 1. PR diff
+# 1. PR diff. Prefer local git; the factory merges squash PRs with
+# --delete-branch, so the branch may already be gone from the local repo when
+# the gate runs late or a retry scores an old run — fall back to GitHub, which
+# always has the PR diff. Never score against an empty diff: that produced
+# false 0.1 FAILs on 12/6 (run 20261206-185833-def6e4).
 diff_content = ""
 diff_stat = ""
-try:
-    diff_stat = subprocess.check_output(
-        ["git", "-C", REPO, "diff", f"{BASE}...{branch}", "--stat"],
-        text=True, stderr=subprocess.DEVNULL
-    )[:2000]
-    diff_content = subprocess.check_output(
-        ["git", "-C", REPO, "diff", f"{BASE}...{branch}"],
-        text=True, stderr=subprocess.DEVNULL
-    )[:80000]  # Cap at 80k chars; basalt serves 131k ctx, prompt totals ~92k
-except Exception as e:
-    print(f"  ⚠️  Could not get diff: {e}")
+_diff_ok = False
+if branch and REPO:
+    try:
+        diff_stat = subprocess.check_output(
+            ["git", "-C", REPO, "diff", f"{BASE}...{branch}", "--stat"],
+            text=True, stderr=subprocess.DEVNULL
+        )[:2000]
+        diff_content = subprocess.check_output(
+            ["git", "-C", REPO, "diff", f"{BASE}...{branch}"],
+            text=True, stderr=subprocess.DEVNULL
+        )[:80000]  # Cap at 80k chars; basalt serves 131k ctx, prompt totals ~92k
+        _diff_ok = bool(diff_content.strip())
+    except Exception as e:
+        print(f"  ⚠️  Local diff unavailable: {e}")
+if not _diff_ok and pr_url:
+    try:
+        gh_diff = subprocess.check_output(
+            ["gh", "pr", "diff", pr_url], text=True, stderr=subprocess.DEVNULL
+        )[:80000]
+        gh_stat = subprocess.check_output(
+            ["gh", "pr", "view", pr_url, "--json", "additions,deletions",
+             "--jq", '"\\(.additions) additions, \\(.deletions) deletions"'],
+            text=True, stderr=subprocess.DEVNULL
+        )[:2000]
+        if gh_diff.strip():
+            diff_content, diff_stat = gh_diff, gh_stat
+            _diff_ok = True
+            print("  ℹ️  Diff fetched from GitHub (branch not in local repo)")
+    except Exception as e:
+        print(f"  ⚠️  GitHub diff fallback failed: {e}")
+if not _diff_ok:
+    print("  ⚠️  No diff obtainable — scoring would be meaningless; aborting")
+    sys.exit(2)
 
 # 2. CI results (check logs from the run dir)
 ci_log = ""
