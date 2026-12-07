@@ -240,17 +240,23 @@ else:
     ))
     _model = os.environ.get("FACTORY_JUDGE_MODEL", "claude-sonnet-5-5")
 
-response = client.chat.completions.create(
-    model=_model,
-    messages=[
-        {"role": "system", "content": "You are a code review scorer. Be precise and honest. Score based on evidence in the diff and CI results, not assumptions."},
-        {"role": "user", "content": scoring_prompt},
-    ],
-    temperature=0,
-    max_tokens=4000,  # reasoning models spend part of the budget on thinking
-)
+def _call_judge(budget: int):
+    return client.chat.completions.create(
+        model=_model,
+        messages=[
+            {"role": "system", "content": "You are a code review scorer. Be precise and honest. Score based on evidence in the diff and CI results, not assumptions."},
+            {"role": "user", "content": scoring_prompt},
+        ],
+        temperature=0,
+        max_tokens=budget,  # reasoning models spend part of the budget on thinking
+    )
+
+response = _call_judge(16000)
 
 raw_response = response.choices[0].message.content or ""
+_finish = getattr(response.choices[0], "finish_reason", None)
+(RUN_DIR / "score-raw.txt").write_text(f"finish_reason={_finish}\n---\n{raw_response}")
+print(f"  🧾 judge finish_reason={_finish}, {len(raw_response)} chars")
 
 # Parse JSON from response — judges often wrap JSON in fences or prose.
 def _extract_json(text: str):
@@ -277,6 +283,15 @@ def _extract_json(text: str):
     raise ValueError(f"judge response is not JSON: {text[:400]!r}")
 
 try:
+    scores_json = _extract_json(raw_response)
+except ValueError:
+    # Truncated or malformed judge output: one retry with a larger budget.
+    print("  🔁 judge output unparseable — retrying once with a larger token budget")
+    response = _call_judge(24000)
+    raw_response = response.choices[0].message.content or ""
+    _finish = getattr(response.choices[0], "finish_reason", None)
+    (RUN_DIR / "score-raw.txt").write_text(f"finish_reason={_finish}\n---\n{raw_response}")
+    print(f"  🧾 judge finish_reason={_finish}, {len(raw_response)} chars")
     scores_json = _extract_json(raw_response)
 except ValueError as e:
     print(f"  ⚠️  {e}", file=sys.stderr)
