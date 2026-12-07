@@ -30,7 +30,7 @@
 #   RALPH_MAX_ITERS        — Max iterations (default: 8)
 #   RALPH_MAX_COST_USD     — Max spend per run (default: 50.00)
 #   RALPH_REPO             — Repo path (default: ~/src/flowstate)
-#   RALPH_CLI              — Which CLI to run: claude (default), agy, or opencode
+#   RALPH_CLI              — Which CLI to run: opencode (default), claude, or agy
 #   RALPH_MODEL            — Model (default: openai/qwen4-35b-a3b, Chonk basalt via opencode). Format is CLI-specific:
 #                            claude -> model name; agy -> effort-suffixed (e.g. gemini-4-neon-medium);
 #                            opencode -> provider/model#variant (e.g. openai/qwen3.8-27b)
