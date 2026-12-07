@@ -31,7 +31,7 @@
 #   RALPH_MAX_COST_USD     — Max spend per run (default: 50.00)
 #   RALPH_REPO             — Repo path (default: ~/src/flowstate)
 #   RALPH_CLI              — Which CLI to run: claude (default), agy, or opencode
-#   RALPH_MODEL            — Model (default: claude-opus-5-5). Format is CLI-specific:
+#   RALPH_MODEL            — Model (default: openai/qwen4-35b-a3b, Chonk basalt via opencode). Format is CLI-specific:
 #                            claude -> model name; agy -> effort-suffixed (e.g. gemini-4-neon-medium);
 #                            opencode -> provider/model#variant (e.g. openai/qwen3.8-27b)
 #   RALPH_EFFORT           — Claude Code effort: low|medium|high|xhigh|max (default: high)
@@ -47,9 +47,9 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 MAX_ITERS="${RALPH_MAX_ITERS:-8}"
 MAX_COST="${RALPH_MAX_COST_USD:-50.00}"
 REPO="${RALPH_REPO:-$HOME/src/flowstate}"
-MODEL="${RALPH_MODEL:-claude-opus-5-5}"
+MODEL="${RALPH_MODEL:-openai/qwen4-35b-a3b}"
 EFFORT="${RALPH_EFFORT:-high}"
-CLI="${RALPH_CLI:-claude}"
+CLI="${RALPH_CLI:-opencode}"
 PROJECT="${BRAINTRUST_CC_PROJECT:-factory}"
 NOTIFY_CHAT="${RALPH_NOTIFY_CHAT:-906083113}"
 CHECKS="${RALPH_CHECKS:-}"
@@ -212,9 +212,18 @@ notify() {
   local msg="$1"
   echo "  📨 $msg"
 
-  # Use openclaw CLI if available, otherwise skip
-  if command -v openclaw &>/dev/null && [[ -n "$NOTIFY_CHAT" ]]; then
-    openclaw message send --channel telegram --target "$NOTIFY_CHAT" --message "$msg" 2>/dev/null || true
+  # Send directly via the Telegram Bot API. (Previously went through
+  # `openclaw message send`, whose gateway delivery path double-delivered
+  # every message — one curl, exactly one delivery.)
+  local token="${TELEGRAM_BOT_TOKEN:-}"
+  if [[ -z "$token" ]]; then
+    token=$(python3 -c "import json,os;print(json.load(open(os.path.expanduser('~/.openclaw/openclaw.json')))['channels']['telegram'].get('botToken',''))" 2>/dev/null)
+  fi
+  if [[ -n "$token" && -n "$NOTIFY_CHAT" ]]; then
+    curl -sf -X POST "https://api.telegram.org/bot${token}/sendMessage" \
+      --data-urlencode "chat_id=${NOTIFY_CHAT}" \
+      --data-urlencode "text=${msg}" \
+      --data-urlencode "parse_mode=Markdown" >/dev/null 2>&1 || true
   fi
 }
 
@@ -772,12 +781,11 @@ EOF
         FEEDBACK="$GATE_BODY"
         STATUS="review"
         # Surface the findings on the PR itself so a human can see why the run
-        # was bounced — once per run, best-effort (never wedges the loop).
-        if [[ -n "$PR_URL" && "${PR_REVIEW_POSTED:-false}" != "true" ]]; then
+        # was bounced — every bounce, best-effort (never wedges the loop).
+        if [[ -n "$PR_URL" ]]; then
           PR_REVIEW_OUT="$("${SCRIPT_DIR}/.venv/bin/python3" "${SCRIPT_DIR}/hooks/pr_review.py" \
             "$LOG_DIR/score.json" "$PR_URL" --gate "$REVIEW_GATE" 2>/dev/null)" || PR_REVIEW_OUT="SKIP|pr_review.py failed"
           echo "  📎 PR findings: ${PR_REVIEW_OUT}"
-          [[ "${PR_REVIEW_OUT%%|*}" != "SKIP" ]] && PR_REVIEW_POSTED=true
         fi
         notify "🔍 Review gate: below the ${REVIEW_GATE} bar — iteration $((ITER + 1)) will address the findings"
         beads_comment "🔍 *** — review gate iteration $ITER: BELOW BAR**
