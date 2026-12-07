@@ -284,6 +284,32 @@ if [[ -z "$BASE_REF" ]]; then
 fi
 echo "   Base ref: $BASE_REF"
 
+# ── Reuse the bead's existing open PR, if any ──
+# Review-gate retries re-dispatch the same bead. Without this, each run
+# creates its own branch + PR unconditionally and the ticket ends up with
+# duplicate PRs (2026-12-07: factory-2dm produced PR #23 and #24 pointing at
+# the identical commit). The PR body carries the bead id ("Tracker issue"),
+# so an open PR whose body contains the bead id is this ticket's PR.
+BEAD_PR_REUSE=""
+if [[ -n "$BEADS_ISSUE" ]] && command -v gh >/dev/null 2>&1; then
+  BEAD_PR_INFO=$(gh pr list --state open --limit 100 \
+    --json headRefName,url,body \
+    --jq ".[] | select((.body // \"\") | contains(\"$BEADS_ISSUE\")) | \"\(.headRefName)|\(.url)\"" \
+    2>/dev/null | head -1 || true)
+  if [[ -n "$BEAD_PR_INFO" ]]; then
+    REUSE_BRANCH="${BEAD_PR_INFO%%|*}"
+    REUSE_PR_URL="${BEAD_PR_INFO#*|}"
+    if git checkout "$REUSE_BRANCH" 2>/dev/null || git checkout -b "$REUSE_BRANCH" "origin/$REUSE_BRANCH" 2>/dev/null; then
+      BRANCH="$REUSE_BRANCH"
+      PR_URL="$REUSE_PR_URL"
+      BEAD_PR_REUSE=1
+      echo "   ♻️  Bead $BEADS_ISSUE already has an open PR — reusing: $REUSE_PR_URL (branch $BRANCH)"
+    else
+      echo "   ⚠️  Could not check out $REUSE_BRANCH (dirty worktree?) — falling back to a new branch/PR"
+    fi
+  fi
+fi
+
 # Create or checkout branch
 if ! git show-ref --verify --quiet "refs/heads/$BRANCH" 2>/dev/null; then
   git checkout -b "$BRANCH" "$BASE_REF" 2>/dev/null || git checkout -b "$BRANCH"
@@ -609,9 +635,13 @@ $PROMPT"
     CLAUDE_ELAPSED=$((CLAUDE_ELAPSED + 10))
     if [[ $CLAUDE_ELAPSED -ge $CLAUDE_TIMEOUT ]]; then
       echo "  ⏰ Claude Code timed out after ${CLAUDE_TIMEOUT}s — killing"
-      kill "$CLAUDE_PID" 2>/dev/null
+      # Guarded with || true: under `set -euo pipefail` (line 42), a kill that
+      # fails because the child already exited makes ralph.sh exit silently
+      # mid-timeout — observed 2026-12-07 run 20261207-080630: "killing"
+      # printed, then the whole script vanished with no result.json.
+      kill "$CLAUDE_PID" 2>/dev/null || true
       sleep 2
-      kill -9 "$CLAUDE_PID" 2>/dev/null
+      kill -9 "$CLAUDE_PID" 2>/dev/null || true
       break
     fi
   done
@@ -715,7 +745,9 @@ $EVAL_MD"
   git push -u origin "$BRANCH" 2>&1
   echo "  📤 Pushed branch: $BRANCH"
 
-  if [[ "$PR_CREATED" == false ]]; then
+  # PR_URL non-empty means the bead's PR was reused at startup (BEAD_PR_REUSE);
+  # pushing to its branch updates that PR instead of opening a duplicate.
+  if [[ "$PR_CREATED" == false && -z "$PR_URL" ]]; then
     PR_RAW=$(gh pr create \
       --title "$TASK_TITLE" \
       --body "$(cat <<EOF
